@@ -1,0 +1,78 @@
+diff --git a/inc/eeprom_addresses.h b/inc/eeprom_addresses.h
+--- a/inc/eeprom_addresses.h
++++ b/inc/eeprom_addresses.h
+@@ -16,7 +16,8 @@
+ // 0x0002 — layout movido pra S1/S2 (16K pages) após colisão com ODrive NVM
+ // 0x0003 — adicionados ADR_GPIO_AXIS_FLAGS + ADR_GPIO_AXIS_FREQ_X10 (NB_OF_VAR 45→47)
+ // 0x0004 — adicionados ADR_AXIS_EQ_WEIGHT/CHASSIS/ROAD (NB_OF_VAR 47→50)
+-#define EE_LAYOUT_VERSION 0x0004
++// 0x0005 — adicionados ADR_T300_* (registres SPI3 + masque 24b + D-Pad, NB_OF_VAR 50→55)
++#define EE_LAYOUT_VERSION 0x0005
+ 
+ // System / meta
+ #define ADR_SYSTEM_MARKER 0x0001
+@@ -85,10 +86,18 @@
+ #define ADR_AXIS_EQ_CHASSIS 0x0273
+ #define ADR_AXIS_EQ_ROAD 0x0274
+ 
++// Registres à décalage SPI3 (3x HEF4021 / T300) + masque 24 bits + D-Pad
++#define ADR_T300_CFG     0x0280 // bit0: enabled (0/1), bit1: skip_id_byte (0/1)
++#define ADR_T300_MASK_LO 0x0281 // bits 0..15 du masque 24 bits
++#define ADR_T300_MASK_HI 0x0282 // bits 16..23 du masque 24 bits
++#define ADR_T300_DPAD_UD 0x0283 // LSB: bit UP (0..23, 0xFF=off), MSB: bit DOWN
++#define ADR_T300_DPAD_LR 0x0284 // LSB: bit LEFT (0..23, 0xFF=off), MSB: bit RIGHT
++
+ // 50 entradas: 4 system + 7 ffb + 12 axis (10 + 2 ZEROOFS) + 5 odrive
+ // + 15 gpio (5 pinos × 3 campos) + 1 vbus_divider + 2 axis_proc
+ // + 3 axis_eq
+-#define NB_OF_VAR 50
++// + 5 t300_registers
++#define NB_OF_VAR 55
+ extern const uint16_t VirtAddVarTab[NB_OF_VAR];
+ 
+ #endif
+diff --git a/src/eeprom_addresses.c b/src/eeprom_addresses.c
+--- a/src/eeprom_addresses.c
++++ b/src/eeprom_addresses.c
+@@ -26,4 +26,7 @@ const uint16_t VirtAddVarTab[NB_OF_VAR] = {
+     ADR_GPIO_AXIS_FREQ_X10,
+     // EQ por banda (gains em décimos de dB)
+     ADR_AXIS_EQ_WEIGHT, ADR_AXIS_EQ_CHASSIS, ADR_AXIS_EQ_ROAD,
++    // Registres SPI3 + D-Pad
++    ADR_T300_CFG, ADR_T300_MASK_LO, ADR_T300_MASK_HI,
++    ADR_T300_DPAD_UD, ADR_T300_DPAD_LR,
+ };
+diff --git a/inc/ffb_defs.h b/inc/ffb_defs.h
+--- a/inc/ffb_defs.h
++++ b/inc/ffb_defs.h
+@@ -134,6 +134,9 @@ struct __attribute__((__packed__)) reportHID_t {
+     int32_t MotorError = 0;
+     int32_t EncoderError = 0;
+     int32_t ControllerError = 0;
++    // D-Pad / Hat Switch (bits 0..3 = POV 0..7, 8 = neutre; bits 4..7 = padding)
++    // Append-only en fin de struct pour préserver la télémétrie 1 kHz existante.
++    uint8_t Hat = 8;
+ };
+ #endif
+ #endif /* FFB_DEFS_H_ */
+diff --git a/inc/usb_hid_ffb_desc.h b/inc/usb_hid_ffb_desc.h
+--- a/inc/usb_hid_ffb_desc.h
++++ b/inc/usb_hid_ffb_desc.h
+@@ -115,6 +115,19 @@
+     0x95, 0x04, /* REPORT_COUNT (4) */\
+     0x81, 0x02, /* INPUT (Data,Var,Abs) */\
++    /* Hat Switch (D-Pad POV 8 directions + Null state, 4 bits + 4 bits pad) */\
++    0x05, 0x01, /* USAGE_PAGE (Generic Desktop) */\
++    0x09, HID_USAGE_POV, /* USAGE (Hat switch) */\
++    0x15, 0x00, /* LOGICAL_MINIMUM (0) */\
++    0x25, 0x07, /* LOGICAL_MAXIMUM (7) */\
++    0x35, 0x00, /* PHYSICAL_MINIMUM (0) */\
++    0x46, 0x3B, 0x01, /* PHYSICAL_MAXIMUM (315) */\
++    0x65, 0x14, /* UNIT (Eng Rot:Angular Pos) */\
++    0x75, 0x04, /* REPORT_SIZE (4) */\
++    0x95, 0x01, /* REPORT_COUNT (1) */\
++    0x81, 0x42, /* INPUT (Data,Var,Abs,Null) */\
++    0x75, 0x04, /* REPORT_SIZE (4) padding */\
++    0x95, 0x01, /* REPORT_COUNT (1) */\
++    0x81, 0x03, /* INPUT (Cnst,Var,Abs) */\
+     0xc0,       /* END_COLLECTION */

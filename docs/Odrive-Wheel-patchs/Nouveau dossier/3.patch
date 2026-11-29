@@ -1,0 +1,105 @@
+diff --git a/src/gpio_inputs.cpp b/src/gpio_inputs.cpp
+--- a/src/gpio_inputs.cpp
++++ b/src/gpio_inputs.cpp
+@@ -2,6 +2,7 @@
+ #include "eeprom_addresses.h"
+ #include "flash_helpers.h"
+ #include "stm32f4xx_hal.h"
++#include "t300_buttons.h"
+ 
+ extern "C" float get_adc_relative_voltage_ch(uint16_t channel);
+ extern "C" void ffb_axis_zeroenc(void);
+@@ -71,6 +72,8 @@ static inline void unpack_cfg(uint16_t p, uint8_t *mode, uint8_t *idx, uint8_t
+ // Reconfigura o pino físico baseado no s_cfg[idx0].
+ static void apply_pin_mode(int idx0) {
+     if (idx0 < 0 || idx0 >= GPIO_INPUTS_COUNT) return;
++    // Si la lecture des registres SPI3 est active, GPIO6 (PB2) est réservé comme broche LATCH/PL.
++    if (idx0 == GPIO_INPUT_T300_LATCH_IDX && t300_buttons_get_enabled()) return;
+     const gpio_pin_t *p = &s_pins[idx0];
+     GPIO_InitTypeDef init = {};
+     init.Pin = p->pin;
+diff --git a/src/ffb_task.cpp b/src/ffb_task.cpp
+--- a/src/ffb_task.cpp
++++ b/src/ffb_task.cpp
+@@ -435,9 +435,12 @@
+         gpio_inputs_update_report(&rpt.buttons, &rpt.RX, &rpt.RY, &rpt.RZ, &rpt.Slider);
+         // Poll T300 at 250 Hz, not on every 1 kHz HID report.
+         static uint8_t t300_poll_divider = 0;
+-        if (++t300_poll_divider >= 4) {
+-            t300_poll_divider = 0;
+-            (void)t300_buttons_update(); // Busy SPI: retain last valid state.
++        if (t300_buttons_get_enabled()) {
++            if (++t300_poll_divider >= 4) {
++                t300_poll_divider = 0;
++                (void)t300_buttons_update(); // Busy SPI: retain last valid state.
++            }
++            rpt.buttons |= t300_buttons_get_hid_mask();
+         }
+-        // T300 buttons use HID bits 40..63; existing GPIO indexes stay unchanged.
+-        rpt.buttons |= t300_buttons_get_hid_mask();
++        rpt.Hat = t300_buttons_get_hat();
+diff --git a/src/cmd_table.cpp b/src/cmd_table.cpp
+--- a/src/cmd_table.cpp
++++ b/src/cmd_table.cpp
+@@ -15,6 +15,7 @@ extern "C" {
+ #include "gpio_inputs.h"
+ #include "gpio_axis_proc.h"
+ }
++#include "t300_buttons.h"
+ 
+ // ---- Handlers ASCII pour les registres à décalage SPI3 (t300.*) ----
+ static int h_t300_en(uint8_t inst, CmdType type, const char *val, char *out, size_t sz) {
+@@ -22,6 +23,54 @@ static int h_t300_en(uint8_t inst, CmdType type, const char *val, char *out, siz
+     if (type == CMD_TYPE_GET) { snprintf(out, sz, "%d", t300_buttons_get_enabled() ? 1 : 0); return 0; }
+     if (type == CMD_TYPE_SET && val) {
+         bool en = (atoi(val) != 0);
++        t300_buttons_set_enabled(en);
++        if (!en) { gpio_inputs_init(); } // Restaure GPIO6 si configuré comme entrée standard
++        snprintf(out, sz, "OK");
++        return 0;
++    }
++    return -1;
++}
++static int h_t300_skipid(uint8_t inst, CmdType type, const char *val, char *out, size_t sz) {
++    (void)inst;
++    if (type == CMD_TYPE_GET) { snprintf(out, sz, "%d", t300_buttons_get_skip_id() ? 1 : 0); return 0; }
++    if (type == CMD_TYPE_SET && val) { t300_buttons_set_skip_id(atoi(val) != 0); snprintf(out, sz, "OK"); return 0; }
++    return -1;
++}
++static int h_t300_mask(uint8_t inst, CmdType type, const char *val, char *out, size_t sz) {
++    (void)inst;
++    if (type == CMD_TYPE_GET) { snprintf(out, sz, "0x%06lX", (unsigned long)t300_buttons_get_mask()); return 0; }
++    if (type == CMD_TYPE_SET && val) {
++        uint32_t m = (uint32_t)strtoul(val, NULL, 0);
++        t300_buttons_set_mask(m);
++        snprintf(out, sz, "OK");
++        return 0;
++    }
++    return -1;
++}
++static int h_t300_dpad(uint8_t inst, CmdType type, const char *val, char *out, size_t sz) {
++    (void)inst;
++    uint8_t u, d, l, r;
++    t300_buttons_get_dpad(&u, &d, &l, &r);
++    if (type == CMD_TYPE_GET) { snprintf(out, sz, "%u,%u,%u,%u", u, d, l, r); return 0; }
++    if (type == CMD_TYPE_SET && val) {
++        unsigned uu = 255, dd = 255, ll = 255, rr = 255;
++        if (sscanf(val, "%u,%u,%u,%u", &uu, &dd, &ll, &rr) == 4) {
++            t300_buttons_set_dpad((uint8_t)uu, (uint8_t)dd, (uint8_t)ll, (uint8_t)rr);
++            snprintf(out, sz, "OK");
++            return 0;
++        }
++    }
++    return -1;
++}
++static int h_t300_state(uint8_t inst, CmdType type, const char *val, char *out, size_t sz) {
++    (void)inst; (void)val;
++    if (type != CMD_TYPE_GET) return -1;
++    snprintf(out, sz, "en=%d skipid=%d mask=0x%06lX raw=0x%06lX hat=%u",
++        t300_buttons_get_enabled() ? 1 : 0,
++        t300_buttons_get_skip_id() ? 1 : 0,
++        (unsigned long)t300_buttons_get_mask(),
++        (unsigned long)t300_buttons_get_state(),
++        (unsigned)t300_buttons_get_hat());
++    return 0;
++}

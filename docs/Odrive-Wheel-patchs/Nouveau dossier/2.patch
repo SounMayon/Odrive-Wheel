@@ -1,0 +1,300 @@
+diff --git a/inc/t300_buttons.h b/inc/t300_buttons.h
+--- a/inc/t300_buttons.h
++++ b/inc/t300_buttons.h
+@@ -11,17 +11,30 @@
+ #define T300_BUTTON_COUNT 24u
+ #define T300_BUTTON_MASK  0x00FFFFFFUL
+ #define T300_SPI_FRAME_BYTES 4u
++#define T300_DPAD_NONE 0xFFu
+ 
+ /*
+  * Keep the existing Odrive-Wheel GPIO button indexes (normally 0..39)
+  * unchanged. T300 buttons occupy HID Button 41..64 (bits 40..63).
+  */
+ #define T300_HID_FIRST_BIT 16u
+ 
+ #ifdef __cplusplus
+ extern "C" {
+ #endif
+ 
+ /* Configure PB2/GPIO6 as the active-high parallel-load (PL/LATCH) output. */
+ void t300_buttons_init(void);
++int  t300_buttons_save(int *writes_out, int *errors_out);
++
++void     t300_buttons_set_enabled(bool en);
++bool     t300_buttons_get_enabled(void);
++void     t300_buttons_set_skip_id(bool skip_id);
++bool     t300_buttons_get_skip_id(void);
++void     t300_buttons_set_mask(uint32_t mask);
++uint32_t t300_buttons_get_mask(void);
++void     t300_buttons_set_dpad(uint8_t up, uint8_t down, uint8_t left, uint8_t right);
++void     t300_buttons_get_dpad(uint8_t *up, uint8_t *down, uint8_t *left, uint8_t *right);
+ 
+ /*
+  * Read one 4-byte Thrustmaster frame through the shared SPI3 arbiter.
+@@ -31,6 +44,7 @@ void t300_buttons_init(void);
+ bool t300_buttons_update(void);
+ 
+ /* Last valid button state, bit 0..23; 1 means pressed. */
+ uint32_t t300_buttons_get_state(void);
++uint32_t t300_buttons_get_masked_state(void);
+ 
+ /* Last complete 32-bit wire frame, bytes packed little-endian. */
+ uint32_t t300_buttons_get_raw_frame(void);
+@@ -44,6 +58,9 @@ bool t300_buttons_is_initialized(void);
+ /* Convert the 24 buttons into their assigned positions in the 64-bit HID mask. */
+ uint64_t t300_buttons_get_hid_mask(void);
+ 
++/* Convert the 4 mapped D-Pad bits into a standard HID Hat value (0..7, 8=neutral). */
++uint8_t  t300_buttons_get_hat(void);
++
+ #ifdef __cplusplus
+ }
+ #endif
+@@ -54,13 +71,19 @@ uint64_t t300_buttons_get_hid_mask(void);
+  * rx[1..3] are 24 active-low button bits, LSB-first within each byte.
+  */
+ static inline uint32_t t300_buttons_decode_frame(const uint8_t rx[T300_SPI_FRAME_BYTES]) {
+     if (rx == 0) {
+         return 0;
+     }
+ 
+     const uint32_t wire = ((uint32_t)rx[0])
+                         | ((uint32_t)rx[1] << 8)
+                         | ((uint32_t)rx[2] << 16)
+                         | ((uint32_t)rx[3] << 24);
+ 
+     const uint32_t command_bits = (wire >> 8) & T300_BUTTON_MASK;
+     return (~command_bits) & T300_BUTTON_MASK;
+ }
++
++static inline uint32_t t300_buttons_decode_raw24(const uint8_t rx[T300_SPI_FRAME_BYTES]) {
++    if (rx == 0) return 0;
++    const uint32_t raw24 = ((uint32_t)rx[0])
++                         | ((uint32_t)rx[1] << 8)
++                         | ((uint32_t)rx[2] << 16);
++    return (~raw24) & T300_BUTTON_MASK;
++}
+ 
+ #endif /* T300_BUTTONS_H_ */
+diff --git a/src/t300_buttons.cpp b/src/t300_buttons.cpp
+--- a/src/t300_buttons.cpp
++++ b/src/t300_buttons.cpp
+@@ -1,6 +1,8 @@
+ #include "t300_buttons.h"
+ 
+ #include "board.h"
++#include "eeprom_addresses.h"
++#include "flash_helpers.h"
+ #include "stm32f4xx_hal.h"
+ 
+ namespace {
+@@ -12,6 +14,13 @@ volatile uint32_t s_t300_raw_frame = 0xFFFFFFFFUL;
+ volatile uint32_t s_t300_error_count = 0;
+ volatile uint32_t s_t300_success_count = 0;
+ bool s_t300_initialized = false;
++bool s_t300_enabled = false;
++bool s_t300_skip_id = false; // false = 3 registres bruts (24 bits), true = trame T300 (32 bits avec ID)
++uint32_t s_t300_mask = T300_BUTTON_MASK;
++uint8_t s_dpad_up = T300_DPAD_NONE;
++uint8_t s_dpad_down = T300_DPAD_NONE;
++uint8_t s_dpad_left = T300_DPAD_NONE;
++uint8_t s_dpad_right = T300_DPAD_NONE;
+ 
+ SPI_InitTypeDef make_t300_spi_config(void) {
+     SPI_InitTypeDef config = {};
+@@ -28,23 +37,108 @@ SPI_InitTypeDef make_t300_spi_config(void) {
+     return config;
+ }
+ 
++void configure_latch_pin(bool enable) {
++    if (enable) {
++        __HAL_RCC_GPIOB_CLK_ENABLE();
++        s_t300_initialized = s_t300_latch_gpio.config(
++            GPIO_MODE_OUTPUT_PP,
++            GPIO_NOPULL,
++            GPIO_SPEED_FREQ_LOW
++        );
++        s_t300_latch_gpio.write(false);
++    } else {
++        s_t300_initialized = false;
++        s_t300_buttons = 0;
++        s_t300_raw_frame = 0xFFFFFFFFUL;
++    }
++}
++
+ } // namespace
+ 
+ extern "C" void t300_buttons_init(void) {
+-    /* GPIOB is normally enabled by MX_GPIO_Init; enabling it again is safe. */
+-    __HAL_RCC_GPIOB_CLK_ENABLE();
++    s_t300_enabled = false;
++    s_t300_skip_id = false;
++    s_t300_mask = T300_BUTTON_MASK;
++    s_dpad_up = T300_DPAD_NONE;
++    s_dpad_down = T300_DPAD_NONE;
++    s_dpad_left = T300_DPAD_NONE;
++    s_dpad_right = T300_DPAD_NONE;
++
++    uint16_t v = 0xFFFF;
++    if (Flash_Read(ADR_T300_CFG, &v, false) && v != 0xFFFF) {
++        s_t300_enabled = (v & 0x01u) != 0;
++        s_t300_skip_id = (v & 0x02u) != 0;
++    }
++    uint16_t mlo = 0xFFFF, mhi = 0xFFFF;
++    if (Flash_Read(ADR_T300_MASK_LO, &mlo, false) && mlo != 0xFFFF &&
++        Flash_Read(ADR_T300_MASK_HI, &mhi, false) && mhi != 0xFFFF) {
++        s_t300_mask = ((uint32_t)mlo | ((uint32_t)mhi << 16)) & T300_BUTTON_MASK;
++    }
++    if (Flash_Read(ADR_T300_DPAD_UD, &v, false) && v != 0xFFFF) {
++        uint8_t u = (uint8_t)(v & 0xFFu);
++        uint8_t d = (uint8_t)((v >> 8) & 0xFFu);
++        s_dpad_up = (u < T300_BUTTON_COUNT) ? u : T300_DPAD_NONE;
++        s_dpad_down = (d < T300_BUTTON_COUNT) ? d : T300_DPAD_NONE;
++    }
++    if (Flash_Read(ADR_T300_DPAD_LR, &v, false) && v != 0xFFFF) {
++        uint8_t l = (uint8_t)(v & 0xFFu);
++        uint8_t r = (uint8_t)((v >> 8) & 0xFFu);
++        s_dpad_left = (l < T300_BUTTON_COUNT) ? l : T300_DPAD_NONE;
++        s_dpad_right = (r < T300_BUTTON_COUNT) ? r : T300_DPAD_NONE;
++    }
+ 
+-    s_t300_initialized = s_t300_latch_gpio.config(
+-        GPIO_MODE_OUTPUT_PP,
+-        GPIO_NOPULL,
+-        GPIO_SPEED_FREQ_LOW
+-    );
+-
+-    /* HEF4021 parallel-load is inactive LOW between scans. */
+-    s_t300_latch_gpio.write(false);
+-
+     s_t300_buttons = 0;
+     s_t300_raw_frame = 0xFFFFFFFFUL;
+     s_t300_error_count = 0;
+     s_t300_success_count = 0;
++    configure_latch_pin(s_t300_enabled);
++}
++
++extern "C" int t300_buttons_save(int *writes_out, int *errors_out) {
++    int w = 0, e = 0;
++    uint16_t cfg = (s_t300_enabled ? 0x01u : 0u) | (s_t300_skip_id ? 0x02u : 0u);
++    if (!Flash_Write(ADR_T300_CFG, cfg)) e++; w++;
++    if (!Flash_Write(ADR_T300_MASK_LO, (uint16_t)(s_t300_mask & 0xFFFFu))) e++; w++;
++    if (!Flash_Write(ADR_T300_MASK_HI, (uint16_t)((s_t300_mask >> 16) & 0x00FFu))) e++; w++;
++    if (!Flash_Write(ADR_T300_DPAD_UD, (uint16_t)(s_dpad_up | ((uint16_t)s_dpad_down << 8)))) e++; w++;
++    if (!Flash_Write(ADR_T300_DPAD_LR, (uint16_t)(s_dpad_left | ((uint16_t)s_dpad_right << 8)))) e++; w++;
++    if (writes_out) *writes_out = w;
++    if (errors_out) *errors_out = e;
++    return (e == 0) ? 1 : 0;
++}
++
++extern "C" void t300_buttons_set_enabled(bool en) {
++    if (s_t300_enabled == en && (!en || s_t300_initialized)) return;
++    s_t300_enabled = en;
++    configure_latch_pin(en);
++}
++
++extern "C" bool t300_buttons_get_enabled(void) { return s_t300_enabled; }
++extern "C" void t300_buttons_set_skip_id(bool skip_id) { s_t300_skip_id = skip_id; }
++extern "C" bool t300_buttons_get_skip_id(void) { return s_t300_skip_id; }
++extern "C" void t300_buttons_set_mask(uint32_t mask) { s_t300_mask = mask & T300_BUTTON_MASK; }
++extern "C" uint32_t t300_buttons_get_mask(void) { return s_t300_mask; }
++
++extern "C" void t300_buttons_set_dpad(uint8_t up, uint8_t down, uint8_t left, uint8_t right) {
++    s_dpad_up    = (up < T300_BUTTON_COUNT) ? up : T300_DPAD_NONE;
++    s_dpad_down  = (down < T300_BUTTON_COUNT) ? down : T300_DPAD_NONE;
++    s_dpad_left  = (left < T300_BUTTON_COUNT) ? left : T300_DPAD_NONE;
++    s_dpad_right = (right < T300_BUTTON_COUNT) ? right : T300_DPAD_NONE;
++}
++
++extern "C" void t300_buttons_get_dpad(uint8_t *up, uint8_t *down, uint8_t *left, uint8_t *right) {
++    if (up) *up = s_dpad_up;
++    if (down) *down = s_dpad_down;
++    if (left) *left = s_dpad_left;
++    if (right) *right = s_dpad_right;
+ }
+ 
+ extern "C" bool t300_buttons_update(void) {
++    if (!s_t300_enabled) {
++        return false;
++    }
+     if (!s_t300_initialized) {
+         __atomic_add_fetch(&s_t300_error_count, 1u, __ATOMIC_RELAXED);
+         return false;
+     }
+ 
+     uint8_t rx[T300_SPI_FRAME_BYTES] = {0, 0, 0, 0};
+     const SPI_InitTypeDef config = make_t300_spi_config();
++    const size_t nbytes = s_t300_skip_id ? 4u : 3u;
+ 
+     const bool ok = ext_spi_arbiter.transfer_latch_high(
+         config,
+         s_t300_latch_gpio,
+         rx,
+-        sizeof(rx),
++        nbytes,
+         5, // PL HIGH pulse, microseconds
+         1  // HAL timeout, milliseconds
+     );
+@@ -57,7 +151,9 @@ extern "C" bool t300_buttons_update(void) {
+     const uint32_t wire = ((uint32_t)rx[0])
+                         | ((uint32_t)rx[1] << 8)
+                         | ((uint32_t)rx[2] << 16)
+                         | ((uint32_t)rx[3] << 24);
+-    const uint32_t buttons = t300_buttons_decode_frame(rx);
++    const uint32_t buttons = s_t300_skip_id
++        ? t300_buttons_decode_frame(rx)
++        : t300_buttons_decode_raw24(rx);
+ 
+     __atomic_store_n(&s_t300_raw_frame, wire, __ATOMIC_RELEASE);
+     __atomic_store_n(&s_t300_buttons, buttons, __ATOMIC_RELEASE);
+@@ -68,6 +164,19 @@ extern "C" uint32_t t300_buttons_get_state(void) {
+     return __atomic_load_n(&s_t300_buttons, __ATOMIC_ACQUIRE);
+ }
+ 
++extern "C" uint32_t t300_buttons_get_masked_state(void) {
++    if (!s_t300_enabled) return 0;
++    uint32_t st = t300_buttons_get_state() & s_t300_mask;
++    // Exclut les bits assignés au D-Pad pour éviter un double déclenchement HID
++    uint32_t dpad_excl = 0;
++    if (s_dpad_up < T300_BUTTON_COUNT)    dpad_excl |= (1UL << s_dpad_up);
++    if (s_dpad_down < T300_BUTTON_COUNT)  dpad_excl |= (1UL << s_dpad_down);
++    if (s_dpad_left < T300_BUTTON_COUNT)  dpad_excl |= (1UL << s_dpad_left);
++    if (s_dpad_right < T300_BUTTON_COUNT) dpad_excl |= (1UL << s_dpad_right);
++    return st & (~dpad_excl);
++}
++
+ extern "C" uint32_t t300_buttons_get_raw_frame(void) {
+     return __atomic_load_n(&s_t300_raw_frame, __ATOMIC_ACQUIRE);
+ }
+@@ -85,5 +194,30 @@ extern "C" bool t300_buttons_is_initialized(void) {
+ }
+ 
+ extern "C" uint64_t t300_buttons_get_hid_mask(void) {
+-    return ((uint64_t)t300_buttons_get_state()) << T300_HID_FIRST_BIT;
++    if (!s_t300_enabled) return 0;
++    return ((uint64_t)t300_buttons_get_masked_state()) << T300_HID_FIRST_BIT;
++}
++
++extern "C" uint8_t t300_buttons_get_hat(void) {
++    if (!s_t300_enabled) return 8u;
++    const uint32_t st = t300_buttons_get_state() & s_t300_mask;
++    const bool u = (s_dpad_up < T300_BUTTON_COUNT)    && ((st & (1UL << s_dpad_up)) != 0);
++    const bool d = (s_dpad_down < T300_BUTTON_COUNT)  && ((st & (1UL << s_dpad_down)) != 0);
++    const bool l = (s_dpad_left < T300_BUTTON_COUNT)  && ((st & (1UL << s_dpad_left)) != 0);
++    const bool r = (s_dpad_right < T300_BUTTON_COUNT) && ((st & (1UL << s_dpad_right)) != 0);
++
++    if (u && !d) {
++        if (r && !l) return 1u; // NE
++        if (l && !r) return 7u; // NO
++        return 0u;              // N
++    }
++    if (d && !u) {
++        if (r && !l) return 3u; // SE
++        if (l && !r) return 5u; // SO
++        return 4u;              // S
++    }
++    if (r && !l) return 2u;     // E
++    if (l && !r) return 6u;     // O
++    return 8u;                  // Neutre (Null state)
+ }
