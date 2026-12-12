@@ -1308,6 +1308,9 @@
     border-color: rgba(99, 102, 241, .4);
     background: linear-gradient(135deg, rgba(99,102,241,.05), transparent 50%);
   }
+  .gpio-card.hef-wide {
+    grid-column: 1 / -1;
+  }
   .gpio-card .badge {
     margin-left: auto;
     padding: 2px 9px; border-radius: 999px;
@@ -2416,7 +2419,7 @@ const I18N = {
     'fbt.note':        'Avisos: forças aqui são reais — segure o volante. "Parar tudo" desliga todos os efeitos. Sair da aba também para automaticamente.',
     // Inputs section (PT)
     'inputs.title':       'Entradas digitais e analógicas',
-    'inputs.subtitle':    'GPIOs 1-4 e 6 da MKS XDrive Mini configuráveis como inputs do joystick HID. GPIOs 1-4 suportam Button e Axis (têm ADC); GPIO 6 é digital, só Button.',
+    'inputs.subtitle':    'GPIOs 1-4 e 6 da MKS XDrive Mini configuráveis como inputs do joystick HID. GPIOs 1-4 suportam Button e Axis; GPIO 6 suporta Button, Zero Wheel ou 3xHEF4021BT.',
     'inputs.gpio_label':  'GPIO',
     'inputs.mode':        'Modo',
     'inputs.mode_off':    'Desligado',
@@ -2424,6 +2427,7 @@ const I18N = {
     'inputs.mode_axis':   'Eixo',
     'inputs.mode_thermistor': 'Termistor (NTC)',
     'inputs.mode_zerowheel':  'Zero Wheel',
+    'inputs.mode_hef4021':    '3xHEF4021BT',
     'inputs.button_idx':  'Botão #',
     'inputs.axis_idx':    'Eixo',
     'inputs.invert':      'Inverter',
@@ -2460,6 +2464,21 @@ const I18N = {
     'inputs.thermistor_go_motor':   'Ir pra aba Motor →',
     'inputs.thermistor_activated':  '🌡 GPIO {n} configurado como NTC do motor. Configure o polinômio e limites na aba Motor.',
     'inputs.badge_zerowheel':       '🎯 Zero Wheel',
+    'inputs.badge_hef4021':         '3xHEF4021BT',
+    'inputs.hef_title':             '3xHEF4021BT — 24 botões',
+    'inputs.hef_enable':            'Ativar leitura dos registradores (200 Hz)',
+    'inputs.hef_reload':            'Recarregar',
+    'inputs.hef_apply':             'Aplicar',
+    'inputs.hef_save':              'Salvar NVM/EEPROM',
+    'inputs.hef_status':            'Estado HEF não lido.',
+    'inputs.hef_pending':           'Alterações pendentes — aplique na RAM.',
+    'inputs.hef_unsupported':       'Firmware sem suporte HEF4021BT; atualize o firmware para usar este modo.',
+    'inputs.hef_read_error':        'Não foi possível ler a configuração HEF4021BT.',
+    'inputs.hef_apply_ok':          'Máscara e leitura aplicadas na RAM.',
+    'inputs.hef_apply_error':       'O firmware rejeitou a configuração HEF4021BT; o estado foi recarregado.',
+    'inputs.hef_save_ok':           'Configuração aplicada e salva na EEPROM/NVM.',
+    'inputs.hef_save_error':        'Falha ao salvar. Pare o motor e tente novamente.',
+    'inputs.hef_hardware_warning':  '⚠ A saída serial do HEF4021B não é tri-state. Use um buffer tri-state em DATA, habilitado só com PL baixo; mantenha PL alto em repouso. A ligação direta ao MISO do AS5047P pode causar contenção.',
     'inputs.zerowheel_hint':        '🎯 <b>Zero Wheel</b> — pressionar o botão neste GPIO captura a posição atual como novo centro (igual ao botão Zero do tool). NÃO persiste automaticamente: clique <b>Salvar</b> pra gravar em flash.',
     // DFU section (PT)
     'dfu.title': 'Atualização de Firmware via DFU',
@@ -3430,7 +3449,7 @@ const I18N = {
     'fbt.note':        'Warnings: forces here are real — hold the wheel. "Stop everything" disables all effects. Leaving the tab also stops them automatically.',
     // Inputs section (EN)
     'inputs.title':       'Digital and analog inputs',
-    'inputs.subtitle':    'MKS XDrive Mini GPIOs 1-4 and 6 configurable as joystick inputs via HID. GPIOs 1-4 support Button and Axis (ADC-capable); GPIO 6 is digital, Button only.',
+    'inputs.subtitle':    'MKS XDrive Mini GPIOs 1-4 and 6 configurable as joystick inputs via HID. GPIOs 1-4 support Button and Axis; GPIO 6 supports Button, Zero Wheel, or 3xHEF4021BT.',
     'inputs.gpio_label':  'GPIO',
     'inputs.mode':        'Mode',
     'inputs.mode_off':    'Off',
@@ -3438,6 +3457,7 @@ const I18N = {
     'inputs.mode_axis':   'Axis',
     'inputs.mode_thermistor': 'Thermistor (NTC)',
     'inputs.mode_zerowheel':  'Zero Wheel',
+    'inputs.mode_hef4021':    '3xHEF4021BT',
     'inputs.button_idx':  'Button #',
     'inputs.axis_idx':    'Axis',
     'inputs.invert':      'Invert',
@@ -3474,6 +3494,21 @@ const I18N = {
     'inputs.thermistor_go_motor':   'Go to Motor tab →',
     'inputs.thermistor_activated':  '🌡 GPIO {n} configured as motor NTC. Configure the polynomial and limits in the Motor tab.',
     'inputs.badge_zerowheel':       '🎯 Zero Wheel',
+    'inputs.badge_hef4021':         '3xHEF4021BT',
+    'inputs.hef_title':             '3xHEF4021BT — 24 buttons',
+    'inputs.hef_enable':            'Enable register polling (200 Hz)',
+    'inputs.hef_reload':            'Reload',
+    'inputs.hef_apply':             'Apply',
+    'inputs.hef_save':              'Save NVM/EEPROM',
+    'inputs.hef_status':            'HEF state has not been read.',
+    'inputs.hef_pending':           'Changes pending — apply them to RAM.',
+    'inputs.hef_unsupported':       'Firmware does not support HEF4021BT; update the firmware to use this mode.',
+    'inputs.hef_read_error':        'Unable to read HEF4021BT settings.',
+    'inputs.hef_apply_ok':          'Mask and polling applied to RAM.',
+    'inputs.hef_apply_error':       'Firmware rejected the HEF4021BT settings; state was reloaded.',
+    'inputs.hef_save_ok':           'Configuration applied and saved to EEPROM/NVM.',
+    'inputs.hef_save_error':        'Save failed. Stop the motor and try again.',
+    'inputs.hef_hardware_warning':  '⚠ The HEF4021B serial output is not tri-state. Put a tri-state buffer on DATA, enabled only while PL is low; keep PL high at idle. A direct connection to AS5047P MISO can cause bus contention.',
     'inputs.zerowheel_hint':        '🎯 <b>Zero Wheel</b> — pressing the button on this GPIO captures the current position as the new center (same as the Zero button in the tool). Does NOT persist automatically: click <b>Save</b> to write it to flash.',
     // DFU section (EN)
     'dfu.title': 'Firmware Update via DFU',
@@ -5693,6 +5728,31 @@ function buildInputsHTML() {
     const thermistorOption = hasAdc
       ? '<option value="3" data-i18n="inputs.mode_thermistor">Thermistor (NTC)</option>'
       : '';
+    const hefOption = i === 6
+      ? '<option value="5" data-i18n="inputs.mode_hef4021">3xHEF4021BT</option>'
+      : '';
+    const hefPanel = i === 6 ? `
+      <div class="hef-panel" data-show-when="hef4021" data-display="flex" style="display:none;flex-direction:column;align-items:stretch;gap:8px;background:rgba(59,130,246,.08);padding:12px;border-radius:6px;border:1px solid rgba(59,130,246,.3)">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+          <b data-i18n="inputs.hef_title">3xHEF4021BT — 24 buttons</b>
+          <label style="display:flex;align-items:center;gap:6px;cursor:pointer">
+            <input id="gpio6-hef-enable" type="checkbox" disabled>
+            <span data-i18n="inputs.hef_enable">Enable register polling (200 Hz)</span>
+          </label>
+        </div>
+        <div style="color:var(--warn,#f59e0b);font-size:12px;line-height:1.4" data-i18n="inputs.hef_hardware_warning">
+          ⚠ The HEF4021B data output is not high impedance. Isolate DATA from the AS5047P MISO line before enabling this mode.
+        </div>
+        <div id="gpio6-hef-mask" style="display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:6px 12px;margin-top:4px">
+          ${Array.from({ length: 24 }, (_, bit) => '<label style="display:flex;align-items:center;gap:6px;font-size:13px;padding:3px 2px;min-width:0;white-space:nowrap;color:var(--fg);cursor:pointer"><input type="checkbox" data-hef-bit="' + bit + '" disabled><span>Bit ' + String(bit).padStart(2, '0') + ' / HID ' + String(bit + 9).padStart(2, '0') + '</span><span id="gpio6-hef-live-' + bit + '" style="color:var(--fg-muted)">●</span></label>').join('')}
+        </div>
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:4px">
+          <button type="button" id="gpio6-hef-reload" disabled data-i18n="inputs.hef_reload">Reload</button>
+          <button type="button" id="gpio6-hef-apply" class="primary" disabled data-i18n="inputs.hef_apply">Apply</button>
+          <button type="button" id="gpio6-hef-save" class="ok" disabled data-i18n="inputs.hef_save">Save NVM/EEPROM</button>
+          <span id="gpio6-hef-status" style="font-size:12px;color:var(--fg-muted)" data-i18n="inputs.hef_status">HEF state has not been read.</span>
+        </div>
+      </div>` : '';
     return `
     <div class="gpio-card" id="gpio-card-${i}">
       <h4>
@@ -5708,6 +5768,7 @@ function buildInputsHTML() {
           ${axisOption}
           ${thermistorOption}
           <option value="4" data-i18n="inputs.mode_zerowheel">Zero Wheel</option>
+          ${hefOption}
         </select>
       </div>
       <div class="row" data-show-when="thermistor" style="background:rgba(245,158,11,.08);padding:8px 10px;border-radius:6px;border:1px solid rgba(245,158,11,.3)">
@@ -5725,6 +5786,7 @@ function buildInputsHTML() {
           🎯 <b>Zero Wheel</b> — pressionar o botão neste GPIO captura a posição atual como novo centro (igual ao botão Zero do tool). NÃO persiste automaticamente: clique Salvar pra gravar em flash.
         </span>
       </div>
+      ${hefPanel}
       <div class="row" data-show-when="button">
         <label data-i18n="inputs.button_idx">Button #</label>
         <input type="number" min="0" max="63" data-gpio="${i}" data-field="idx-button">
@@ -5765,8 +5827,8 @@ function buildInputsHTML() {
         <div style="flex:1;display:flex;flex-direction:column;gap:3px" data-show-when="axis">
           <div style="display:flex;gap:6px;align-items:center">
             <span style="font-size:10px;color:var(--muted);min-width:50px" data-i18n="inputs.live_raw">Raw</span>
-            <div class="bar-wrap" style="flex:1"><div class="bar" id="gpio-bar-${i}" style="background:var(--muted)"></div></div>
-            <span class="value" id="gpio-val-${i}" style="min-width:60px;text-align:right;color:var(--muted)">—</span>
+            <div class="bar-wrap" style="flex:1"><div class="bar" id="gpio-bar-${i}" style="background:var(--fg-muted)"></div></div>
+            <span class="value" id="gpio-val-${i}" style="min-width:60px;text-align:right;color:var(--fg-muted)">—</span>
           </div>
           <div style="display:flex;gap:6px;align-items:center">
             <span style="font-size:10px;color:var(--accent);min-width:50px" data-i18n="inputs.live_filt">Filtered</span>
@@ -5776,6 +5838,7 @@ function buildInputsHTML() {
         </div>
         <div class="indicator-btn" id="gpio-ind-${i}" data-show-when="button"></div>
         <span class="value" id="gpio-val-btn-${i}" data-show-when="button">—</span>
+        <span class="value" id="gpio-val-hef-${i}" data-show-when="hef4021" style="display:none">—</span>
       </div>
     </div>
   `;
@@ -5785,7 +5848,7 @@ function buildInputsHTML() {
     <div class="debug-section" style="grid-column:1/-1;">
       <h3 data-i18n="inputs.title">Entradas digitais e analógicas</h3>
       <p style="color:var(--fg-muted);font-size:16px;margin:0;" data-i18n="inputs.subtitle">
-        GPIOs 1-4 e 6 da MKS XDrive Mini configuráveis como botões/eixos do joystick HID. GPIO 6 só suporta Button (digital).
+        GPIOs 1-4 e 6 da MKS XDrive Mini configuráveis como botões/eixos do joystick HID.
       </p>
     </div>
 
@@ -5838,16 +5901,18 @@ function wireInputsTab() {
   // Modes (UI):
   //   0=Off, 1=Button, 2=Axis (ADC only),
   //   3=Thermistor (UI-only, mapped to motor_thermistor),
-  //   4=Zero Wheel (firmware mode 3, edge-detect trigger → ffb_axis_zeroenc).
+  //   4=Zero Wheel (firmware mode 3), 5=3xHEF4021BT (GPIO 6 only, firmware mode 4).
   const refreshVisibility = (cardEl, mode) => {
     cardEl.classList.toggle('active', mode !== '0');
+    cardEl.classList.toggle('hef-wide', cardEl.id === 'gpio-card-6' && mode === '5');
     cardEl.querySelectorAll('[data-show-when]').forEach(el => {
       const want = el.dataset.showWhen;
       const show = (want === 'button'     && mode === '1')
                 || (want === 'axis'       && mode === '2')
                 || (want === 'thermistor' && mode === '3')
-                || (want === 'zerowheel'  && mode === '4');
-      el.style.display = show ? '' : 'none';
+                || (want === 'zerowheel'  && mode === '4')
+                || (want === 'hef4021'    && mode === '5');
+      el.style.display = show ? (el.dataset.display || '') : 'none';
     });
     // Badge no header do card
     const badge = cardEl.querySelector('.badge');
@@ -5856,6 +5921,7 @@ function wireInputsTab() {
                 : mode === '2' ? 'inputs.badge_axis'
                 : mode === '3' ? 'inputs.badge_thermistor'
                 : mode === '4' ? 'inputs.badge_zerowheel'
+                : mode === '5' ? 'inputs.badge_hef4021'
                 : 'inputs.badge_off';
       badge.dataset.i18n = key;
       badge.textContent = t(key);
@@ -5885,13 +5951,42 @@ function wireInputsTab() {
 
   // Carrega cfg atual do device pra cada GPIO (chamado no connect)
   // Não bloqueia a UI se sem conexão — campos ficam em default.
-  const sendOffb = async (cmd, isExec) => {
+  // OpenFFBoard replies to SET/EXEC too; noReply is only for commands with no response.
+  const sendOffb = async (cmd, noReply = false) => {
     if (!writer) return null;
-    return await sendCmd(cmd, !isExec).catch(() => null);
+    return await sendCmd(cmd, !noReply).catch(() => null);
   };
+
+  let hefSupported = false;
+  const setHefControls = (mode) => {
+    const enabled = hefSupported && mode === '5';
+    const option = document.querySelector('#gpio-card-6 [data-field="mode"] option[value="5"]');
+    const enable = document.getElementById('gpio6-hef-enable');
+    const reloadButton = document.getElementById('gpio6-hef-reload');
+    const applyButton = document.getElementById('gpio6-hef-apply');
+    const saveButton = document.getElementById('gpio6-hef-save');
+    if (option) {
+      option.disabled = !hefSupported;
+      option.title = hefSupported ? '' : t('inputs.hef_unsupported');
+    }
+    if (enable) enable.disabled = !enabled;
+    document.querySelectorAll('#gpio6-hef-mask [data-hef-bit]').forEach(box => { box.disabled = !enabled; });
+    if (reloadButton) reloadButton.disabled = !enabled;
+    if (applyButton) applyButton.disabled = !enabled;
+    if (saveButton) saveButton.disabled = !enabled;
+  };
+  window._inputsDisconnected = () => {
+    hefSupported = false;
+    setHefControls('0');
+  };
+  setHefControls('0');
 
   const reload = async () => {
     if (!writer) return;
+    const hefReply = await sendOffb('t300.status?', false);
+    const hefValueMatch = hefReply ? hefReply.match(/^\[t300\.status\?\|([^\]]*)\]$/) : null;
+    hefSupported = !!hefValueMatch && hefValueMatch[1] !== 'ERR' && hefValueMatch[1] !== 'NOT_FOUND';
+
     // Lê estado atual do motor_thermistor pra detectar se algum GPIO está
     // configurado como NTC (override visual do mode firmware pra mode=3).
     // Tolera múltiplos formatos de bool ODrive ("True"/"true"/"1") + trim
@@ -5932,6 +6027,7 @@ function wireInputsTab() {
       //   motor_thermistor flagged -> UI 3 (Thermistor, overrides above)
       let effectiveMode = mv;
       if (mv === '3') effectiveMode = '4';   // firmware ZEROWHEEL -> UI 4
+      if (mv === '4' && i === 6) effectiveMode = '5'; // firmware HEF -> UI 5, même si le probe status échoue
       if (thermistorGpio === i && INPUTS_GPIO_CAPS[i] && INPUTS_GPIO_CAPS[i].adc) {
         effectiveMode = '3';                  // thermistor override (UI-only)
       }
@@ -5951,6 +6047,31 @@ function wireInputsTab() {
       if (ivv !== null) card.querySelector('[data-field="invert"]').checked = ivv === '1';
       if (amv !== null) card.querySelector('[data-field="amin"]').value = amv;
       if (axv !== null) card.querySelector('[data-field="amax"]').value = axv;
+
+      if (i === 6) {
+        const statusEl = document.getElementById('gpio6-hef-status');
+        const enable = document.getElementById('gpio6-hef-enable');
+        const maskReply = await sendOffb('t300.mask?', false);
+        const enableReply = await sendOffb('t300.enable?', false);
+        const maskMatch = maskReply ? maskReply.match(/^\[t300\.mask\?\|(?:0x)?([0-9a-f]{1,6})\]$/i) : null;
+        const enableMatch = enableReply ? enableReply.match(/^\[t300\.enable\?\|([01])\]$/) : null;
+        if (maskMatch) {
+          const mask = parseInt(maskMatch[1], 16) >>> 0;
+          document.querySelectorAll('#gpio6-hef-mask [data-hef-bit]').forEach(box => {
+            box.checked = (mask & (1 << Number(box.dataset.hefBit))) !== 0;
+          });
+        }
+        if (enable && enableMatch) enable.checked = enableMatch[1] === '1';
+        if (!hefSupported) {
+          if (statusEl) statusEl.textContent = t('inputs.hef_unsupported');
+        } else if (statusEl) {
+          const stateMatch = hefValueMatch[1].match(/state=([0-9a-f]{1,6})/i);
+          statusEl.textContent = stateMatch
+            ? 'mode=' + (mv || '?') + ' en=' + (enableMatch ? enableMatch[1] : '?') + ' state=0x' + stateMatch[1].toUpperCase()
+            : t('inputs.hef_status');
+        }
+        setHefControls(effectiveMode);
+      }
     }
   };
 
@@ -6022,11 +6143,19 @@ function wireInputsTab() {
       //   UI 0/1/2 = firmware 0/1/2 (Off, Button, Axis) — direto
       //   UI 3 (Thermistor) = firmware 0 (DISABLED) + motor_thermistor.enabled=True
       //   UI 4 (Zero Wheel) = firmware 3 (GPIO_INPUT_ZEROWHEEL)
+      //   UI 5 (3xHEF4021BT) = firmware 4 (GPIO_INPUT_HEF4021)
       const uiToFw = (uiMode) => {
         if (uiMode === '3') return '0';   // thermistor UI → firmware disabled
         if (uiMode === '4') return '3';   // zero wheel UI 4 → firmware 3
+        if (uiMode === '5') return '4';   // HEF mode
         return uiMode;                    // 0/1/2 direto
       };
+
+      if (i === 6 && newMode === '5' && !hefSupported) {
+        modeSel.value = oldMode;
+        refreshVisibility(card, oldMode);
+        return;
+      }
 
       // Transição PARA Thermistor (UI=3):
       if (newMode === '3') {
@@ -6048,12 +6177,115 @@ function wireInputsTab() {
         await setThermistor(i, false);
       }
       await sendSet(i, 'mode', uiToFw(newMode));
+      if (i === 6) await reload();
     });
     idxBtn.addEventListener('change', () => sendSet(i, 'idx', idxBtn.value));
     idxAxis.addEventListener('change', () => sendSet(i, 'idx', idxAxis.value));
-    invertCk.addEventListener('change', () => sendSet(i, 'invert', invertCk.checked ? '1' : '0'));
+    invertCk.addEventListener('change', async () => {
+      await sendSet(i, 'invert', invertCk.checked ? '1' : '0');
+      if (i === 6) await reload();
+    });
     aminIn.addEventListener('change', () => sendSet(i, 'amin', aminIn.value));
     amaxIn.addEventListener('change', () => sendSet(i, 'amax', amaxIn.value));
+
+    if (i === 6) {
+      const hefStatus = document.getElementById('gpio6-hef-status');
+      const hefReload = document.getElementById('gpio6-hef-reload');
+      const hefApply = document.getElementById('gpio6-hef-apply');
+      const hefSave = document.getElementById('gpio6-hef-save');
+      const responseValue = reply => {
+        const match = reply ? reply.match(/\|([^\]]*)\]$/) : null;
+        return match ? match[1].trim() : null;
+      };
+      const responseOk = reply => {
+        const value = responseValue(reply);
+        return value !== null && !/^(ERR|NOT_FOUND|FAIL)$/i.test(value);
+      };
+      const readMode = async () => {
+        const reply = await sendOffb('gpio.6.mode?', false);
+        const value = responseValue(reply);
+        return value !== null && /^\d+$/.test(value) ? value : null;
+      };
+      const applyHefToRam = async () => {
+        if (!writer) { toast(t('toast.connect_first'), 'err'); return false; }
+        if (!hefSupported) {
+          if (hefStatus) hefStatus.textContent = t('inputs.hef_unsupported');
+          return false;
+        }
+        if (modeSel.value !== '5') {
+          if (hefStatus) hefStatus.textContent = t('inputs.hef_apply_error');
+          return false;
+        }
+
+        let mode = await readMode();
+        if (mode !== '4') {
+          const modeWrite = await sendOffb('gpio.6.mode=4', false);
+          if (!responseOk(modeWrite) || responseValue(modeWrite) !== '4') {
+            await reload();
+            if (hefStatus) hefStatus.textContent = t('inputs.hef_apply_error');
+            return false;
+          }
+          mode = await readMode();
+          if (mode !== '4') {
+            await reload();
+            if (hefStatus) hefStatus.textContent = t('inputs.hef_apply_error');
+            return false;
+          }
+        }
+
+        let mask = 0;
+        document.querySelectorAll('#gpio6-hef-mask [data-hef-bit]').forEach(box => {
+          if (box.checked) mask |= (1 << Number(box.dataset.hefBit));
+        });
+        const enable = document.getElementById('gpio6-hef-enable');
+        const enableValue = enable && enable.checked ? '1' : '0';
+        const maskText = '0x' + (mask >>> 0).toString(16).padStart(6, '0');
+
+        // The firmware answers SET commands. Consume both replies before GET/readback,
+        // otherwise the serial reply queue can associate a write ACK with the next GET.
+        const maskWrite = await sendOffb('t300.mask=' + maskText, false);
+        const enableWrite = responseOk(maskWrite)
+          ? await sendOffb('t300.enable=' + enableValue, false)
+          : null;
+        const maskWriteValue = responseValue(maskWrite);
+        const maskWriteOk = maskWriteValue && /^(?:0x)?[0-9a-f]{1,6}$/i.test(maskWriteValue)
+          && (parseInt(maskWriteValue.replace(/^0x/i, ''), 16) >>> 0) === (mask >>> 0);
+        const enableWriteOk = responseOk(enableWrite) && responseValue(enableWrite) === enableValue;
+        const maskRead = await sendOffb('t300.mask?', false);
+        const enableRead = await sendOffb('t300.enable?', false);
+        const readMask = maskRead ? maskRead.match(/^\[t300\.mask\?\|(?:0x)?([0-9a-f]{1,6})\]$/i) : null;
+        const readEnable = enableRead ? enableRead.match(/^\[t300\.enable\?\|([01])\]$/) : null;
+        const verified = !!maskWriteOk && !!enableWriteOk
+          && !!readMask && (parseInt(readMask[1], 16) >>> 0) === (mask >>> 0)
+          && !!readEnable && readEnable[1] === enableValue;
+
+        await reload();
+        if (hefStatus) hefStatus.textContent = t(verified ? 'inputs.hef_apply_ok' : 'inputs.hef_apply_error');
+        return verified;
+      };
+
+      const markHefPending = () => {
+        if (hefStatus) hefStatus.textContent = t('inputs.hef_pending');
+      };
+      const hefEnable = document.getElementById('gpio6-hef-enable');
+      if (hefEnable) hefEnable.addEventListener('change', markHefPending);
+      document.querySelectorAll('#gpio6-hef-mask [data-hef-bit]').forEach(box => {
+        box.addEventListener('change', markHefPending);
+      });
+      if (hefReload) hefReload.addEventListener('click', () => reload());
+      if (hefApply) hefApply.addEventListener('click', async () => {
+        const ok = await applyHefToRam();
+        if (ok) toast(t('inputs.hef_apply_ok'), 'ok');
+      });
+      if (hefSave) hefSave.addEventListener('click', async () => {
+        const applied = await applyHefToRam();
+        if (!applied) return;
+        const saveReply = await sendOffb('sys.save!', false);
+        const saved = responseValue(saveReply) === 'OK';
+        if (hefStatus) hefStatus.textContent = t(saved ? 'inputs.hef_save_ok' : 'inputs.hef_save_error');
+        toast(t(saved ? 'inputs.hef_save_ok' : 'inputs.hef_save_error'), saved ? 'ok' : 'err');
+      });
+    }
 
     // Botão "Ir pra aba Motor" (aparece só quando mode=Thermistor)
     const goMotorBtn = card.querySelector('[data-field="go-motor"]');
@@ -6119,9 +6351,24 @@ function wireInputsTab() {
       const mode = card.querySelector('[data-field="mode"]').value;
       const valEl    = document.getElementById('gpio-val-' + i);
       const valBtnEl = document.getElementById('gpio-val-btn-' + i);
+      const valHefEl = document.getElementById('gpio-val-hef-' + i);
       if (mode === '0') {
         if (valEl)    valEl.textContent = '—';
         if (valBtnEl) valBtnEl.textContent = '—';
+        if (valHefEl) valHefEl.textContent = '—';
+        continue;
+      }
+      if (i === 6 && mode === '5') {
+        const r = await sendOffb('t300.status?', false);
+        const stateMatch = r ? r.match(/state=([0-9a-f]{1,6})/i) : null;
+        if (stateMatch) {
+          const state = parseInt(stateMatch[1], 16) >>> 0;
+          if (valHefEl) valHefEl.textContent = '0x' + stateMatch[1].toUpperCase().padStart(6, '0');
+          for (let bit = 0; bit < 24; bit++) {
+            const led = document.getElementById('gpio6-hef-live-' + bit);
+            if (led) led.style.color = (state & (1 << bit)) ? 'var(--accent)' : 'var(--fg-muted)';
+          }
+        }
         continue;
       }
       const r = await sendOffb('gpio.' + i + '.cur?', false);
@@ -6183,6 +6430,7 @@ function wireInputsTab() {
   // a aba Inputs ganha/perde foco (UX: usuário não precisa ligar manualmente).
   window._inputsStartPoll = inputsStartPoll;
   window._inputsStopPoll  = inputsStopPoll;
+  window._inputsReload = reload;
   // No-op: botão Start/Stop foi removido — polling é auto-iniciado/parado pelo
   // foco da aba (window._inputsStartPoll/StopPoll via selectTab). Mantida a
   // função pra não quebrar chamadas residuais.
@@ -14967,7 +15215,9 @@ async function connect() {
     // Pequena pausa pra serial estabilizar antes de mandar flood de comandos.
     setTimeout(() => {
       logLine('--- auto-readAll após conexão ---');
-      readAll().catch(e => logLine('readAll auto erro: ' + e.message, 'err'));
+      readAll().catch(e => logLine('readAll auto erro: ' + e.message, 'err')).then(() => {
+        if (typeof window._inputsReload === 'function') return window._inputsReload();
+      }).catch(e => logLine('inputs reload auto erro: ' + e.message, 'err'));
     }, 200);
   } catch (e) {
     setStatus(t('status.error') + ': ' + e.message, 'error');
@@ -14985,6 +15235,7 @@ async function disconnect() {
   } catch (e) {}
   setStatus(t('status.disconnected'));
   toggleControls(false);
+  if (typeof window._inputsDisconnected === 'function') window._inputsDisconnected();
   const pollChk = document.getElementById('poll-enable');
   if (pollChk) pollChk.checked = false;
   const ffbChk = document.getElementById('ffb-poll-enable');
@@ -19953,6 +20204,9 @@ async function tryAutoReconnect(maxAttempts = 8, delayMs = 1000) {
           toggleControls(true);
           logLine('--- auto-reconnect OK (tentativa ' + attempt + ') ---', 'rx');
           readLoop();
+           setTimeout(() => {
+             if (typeof window._inputsReload === 'function') window._inputsReload().catch(() => {});
+           }, 200);
           return true;
         } catch (openErr) {
           // Porta listada mas não pôde abrir (ainda enumerando ou em uso) — tenta de novo.

@@ -144,6 +144,7 @@ namespace OdriveWheel.SimHubPlugin
                     Content = new ScrollViewer { VerticalScrollBarVisibility = ScrollBarVisibility.Auto, Content = stack },
                 });
             }
+            BuildT300SettingsTab(insertAt);
         }
 
         private void BuildParameterList(StackPanel stack, string tab, string commonPrefix, List<ParameterDefinition> parameters)

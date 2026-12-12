@@ -136,6 +136,7 @@ namespace OdriveWheel.SimHubPlugin
 
             UpdateCapabilityStatus(status);
             UpdateParameterRows(status);
+            UpdateT300Connection(status);
             DropReviewIfOutdated(status);
             UpdateSnapshotAge(status);
         }

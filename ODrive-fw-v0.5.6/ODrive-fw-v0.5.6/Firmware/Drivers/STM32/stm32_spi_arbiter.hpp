@@ -78,6 +78,12 @@ public:
      */
     bool transfer(SPI_InitTypeDef config, Stm32Gpio ncs_gpio, const uint8_t* tx_buf, uint8_t* rx_buf, size_t length, uint32_t timeout_ms);
 
+    // Load a parallel shift-register chain (active-HIGH PL) and read it while
+    // holding the same guard used by the shared SPI encoder transfers.
+    bool transfer_latch_high(SPI_InitTypeDef config, Stm32Gpio latch_gpio,
+                             uint8_t* rx_buf, size_t length,
+                             uint32_t latch_high_us, uint32_t timeout_ms);
+
     /**
      * @brief Completion method to be called from HAL_SPI_TxCpltCallback,
      * HAL_SPI_RxCpltCallback and HAL_SPI_TxRxCpltCallback.

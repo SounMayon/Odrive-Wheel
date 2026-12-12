@@ -263,6 +263,7 @@ static int h_safe_status(uint8_t, CmdType t, const char*, char *r, size_t s) {
 // eixo 0-3), invert (0/1), amin/amax (0-4095, só axis), cur (read-only).
 extern "C" {
 #include "gpio_inputs.h"
+#include "t300_buttons.h"
 }
 
 static int h_gpio_mode(uint8_t inst, CmdType t, const char *v, char *r, size_t s) {
@@ -271,7 +272,7 @@ static int h_gpio_mode(uint8_t inst, CmdType t, const char *v, char *r, size_t s
         return 0;
     } else if (t == CMD_TYPE_SET) {
         long val = parse_long(v, -1);
-        if (val < 0 || val > GPIO_INPUT_ZEROWHEEL) return -1;
+        if (val < 0 || val > GPIO_INPUT_HEF4021) return -1;
         if (gpio_inputs_set_mode(inst, (uint8_t)val) != 0) return -1;
         snprintf(r, s, "%ld", val);
         return 0;
@@ -342,6 +343,65 @@ extern "C" uint16_t gpio_inputs_get_filt(uint8_t inst);
 static int h_gpio_filt(uint8_t inst, CmdType t, const char*, char *r, size_t s) {
     if (t != CMD_TYPE_GET) return -1;
     snprintf(r, s, "%u", (unsigned)gpio_inputs_get_filt(inst));
+    return 0;
+}
+
+// T300 / HEF4021BT — polling só é permitido quando GPIO 6 está no modo HEF.
+static int h_t300_enable(uint8_t, CmdType t, const char *v, char *r, size_t s) {
+    if (t == CMD_TYPE_GET) {
+        snprintf(r, s, "%u", t300_buttons_is_enabled() ? 1U : 0U);
+        return 0;
+    }
+    if (t == CMD_TYPE_SET) {
+        long enabled = parse_long(v, -1);
+        if (enabled < 0 || enabled > 1 || !t300_buttons_set_enabled(enabled == 1)) return -1;
+        snprintf(r, s, "%ld", enabled);
+        return 0;
+    }
+    return -1;
+}
+
+static int h_t300_mask(uint8_t, CmdType t, const char *v, char *r, size_t s) {
+    if (t == CMD_TYPE_GET) {
+        snprintf(r, s, "0x%06lX", (unsigned long)t300_buttons_get_mask());
+        return 0;
+    }
+    if (t == CMD_TYPE_SET) {
+        char *end = nullptr;
+        unsigned long mask = strtoul(v, &end, 0);
+        if (end == v || !end || *end != '\0' || mask > T300_BUTTON_MASK) return -1;
+        t300_buttons_set_mask((uint32_t)mask);
+        snprintf(r, s, "0x%06lX", mask);
+        return 0;
+    }
+    return -1;
+}
+
+static int h_t300_invert(uint8_t, CmdType t, const char *v, char *r, size_t s) {
+    if (t == CMD_TYPE_GET) {
+        snprintf(r, s, "%u", (unsigned)gpio_inputs_get_invert(6));
+        return 0;
+    }
+    if (t == CMD_TYPE_SET) {
+        long invert = parse_long(v, -1);
+        if (invert < 0 || invert > 1 || gpio_inputs_set_invert(6, (uint8_t)invert) != 0) return -1;
+        snprintf(r, s, "%ld", invert);
+        return 0;
+    }
+    return -1;
+}
+
+static int h_t300_status(uint8_t, CmdType t, const char*, char *r, size_t s) {
+    if (t != CMD_TYPE_GET) return -1;
+    snprintf(r, s, "mode=%u en=%u inv=%u mask=%06lX raw=%06lX state=%06lX ok=%lu err=%lu",
+             (unsigned)gpio_inputs_get_mode(6),
+             t300_buttons_is_enabled() ? 1U : 0U,
+             (unsigned)gpio_inputs_get_invert(6),
+             (unsigned long)t300_buttons_get_mask(),
+             (unsigned long)t300_buttons_get_raw_frame(),
+             (unsigned long)t300_buttons_get_state(),
+             (unsigned long)t300_buttons_get_success_count(),
+             (unsigned long)t300_buttons_get_error_count());
     return 0;
 }
 
@@ -1112,14 +1172,18 @@ const CmdEntry cmdtable[] = {
     { "sys",   "eeformat",     h_sys_eeformat },      // EEPROM force format (escape hatch)
     { "safe",  "status",       h_safe_status },       // [pkgS] flash guard state (read-only)
     { "sys",   "vbusdiv",      h_sys_vbusdiv },       // VBUS voltage divider (1-50)
-    // GPIO inputs (1-4) — sintaxe: gpio.<inst>.<field>
-    { "gpio",  "mode",         h_gpio_mode },         // 0/1/2/3 = off/button/axis/zerowheel
+    // GPIO inputs (1-4 e 6) — sintaxe: gpio.<inst>.<field>
+    { "gpio",  "mode",         h_gpio_mode },         // 0/1/2/3/4; modo 4 só no GPIO 6
     { "gpio",  "idx",          h_gpio_idx },          // 0-63 botão, 0-3 eixo
     { "gpio",  "invert",       h_gpio_invert },       // 0/1
     { "gpio",  "amin",         h_gpio_amin },         // 0-4095 (só axis)
     { "gpio",  "amax",         h_gpio_amax },         // 0-4095 (só axis)
     { "gpio",  "cur",          h_gpio_cur },          // raw atual (debug/UI)
     { "gpio",  "filt",         h_gpio_filt },         // último valor filtrado (debug/UI)
+    { "t300",  "enable",       h_t300_enable },       // polling só com gpio.6.mode=4
+    { "t300",  "mask",         h_t300_mask },         // máscara individual de 24 bits
+    { "t300",  "invert",       h_t300_invert },       // usa a polaridade já persistida do GPIO 6
+    { "t300",  "status",       h_t300_status },       // estado e contadores
     { "sys",   "reboot",       h_sys_reboot },        // reset chip
     { "sys",   "uptime",       h_sys_uptime },
     { "sys",   "ping",         h_sys_ping },

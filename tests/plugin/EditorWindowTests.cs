@@ -31,7 +31,53 @@ namespace OdriveWheel.SimHubPlugin.Tests
             using (var rig = new WindowTests.WindowRig())
             {
                 var headers = rig.On(w => w.MainTabs.Items.Cast<System.Windows.Controls.TabItem>().Select(t => (string)t.Header).ToArray());
-                Check.Lines(new[] { "Status", "PSU / Brake", "Axis", "Motor", "Encoder", "Controller", "Snapshot", "Extensions" }, headers, "tabs");
+                Check.Lines(new[] { "Status", "PSU / Brake", "Axis", "Motor", "Encoder", "Controller", "3xHEF4021BT", "Snapshot", "Extensions" }, headers, "tabs");
+            }
+        }
+
+        public static void Test_hef_tab_loads_masks_and_refuses_apply_outside_gpio6_mode()
+        {
+            using (var rig = new WindowTests.WindowRig(board =>
+            {
+                board.SetValue("gpio.6.mode", "4");
+                board.SetValue("t300.status", "mode=4 en=0 inv=1 mask=000005 raw=FFFFFF state=000000 ok=0 err=0");
+                board.SetValue("t300.enable", "0");
+                board.SetValue("t300.mask", "0x000005");
+                board.SetValue("t300.invert", "1");
+            }, null))
+            {
+                Check.True(Wait.Until(() => rig.On(w => w.T300Supported && w.T300GpioMode)), "HEF support and GPIO 6 mode are read on connect");
+                Check.True(rig.On(w => w.T300ApplyControl.IsEnabled), "settings can be applied in HEF mode");
+                Check.True(rig.On(w => w.T300ButtonControl(0).IsChecked == true), "mask bit 0 is checked");
+                Check.True(rig.On(w => w.T300ButtonControl(1).IsChecked == false), "mask bit 1 is clear");
+                Check.True(rig.On(w => w.T300ButtonControl(2).IsChecked == true), "mask bit 2 is checked");
+                Check.True(rig.On(w => w.T300InvertControl.IsChecked == true), "GPIO 6 polarity is loaded");
+
+                rig.Host.Invoke(w =>
+                {
+                    w.T300ButtonControl(1).IsChecked = true;
+                    w.T300EnableControl.IsChecked = true;
+                    WindowTests.Click(w.T300ApplyControl);
+                });
+                Check.True(Wait.Until(() => rig.On(w => w.T300StatusControl.Text.Contains("applied and verified"))), "apply completes and verifies read-back");
+                Check.Equal("0x000007", rig.Rig.Board.Value("t300.mask"), "mask in board RAM");
+                Check.Equal("1", rig.Rig.Board.Value("t300.enable"), "polling enabled in board RAM");
+
+                rig.Rig.Board.SetValue("gpio.6.mode", "1");
+                rig.Host.Invoke(w => WindowTests.Click(w.T300ApplyControl));
+                Check.True(Wait.Until(() => !rig.On(w => w.T300GpioMode)), "a live mode change is detected by the apply guard");
+                Check.Equal(1, rig.Rig.Board.CountLine("t300.mask=0x000007"), "the second apply sends no mask write");
+                Check.Equal(1, rig.Rig.Board.CountLine("t300.enable=1"), "the second apply sends no enable write");
+            }
+        }
+
+        public static void Test_hef_tab_disables_controls_when_firmware_has_no_support()
+        {
+            using (var rig = new WindowTests.WindowRig())
+            {
+                Check.True(Wait.Until(() => rig.On(w => !w.T300Supported
+                    && w.T300StatusControl.Text.Contains("does not support"))), "unsupported firmware is identified on connect");
+                Check.True(!rig.On(w => w.T300ApplyControl.IsEnabled), "unsupported firmware cannot apply HEF settings");
             }
         }
 

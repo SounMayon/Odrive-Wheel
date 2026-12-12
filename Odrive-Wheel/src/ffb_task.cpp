@@ -24,6 +24,7 @@
 
 extern "C" {
 #include "gpio_inputs.h"
+#include "t300_buttons.h"
 }
 
 // -------------------- Forward decls dos globals --------------------
@@ -394,6 +395,11 @@ static void ffb_thread(void *arg) {
             if (vbus < s_vbus_min) s_vbus_min = vbus;
         }
 
+        // Poll 3xHEF4021BT through the shared SPI arbiter (200 Hz internally).
+        // A busy transaction is rejected; if the encoder preempts an active
+        // transfer, its current sample can be skipped for the bounded SPI window.
+        t300_buttons_update();
+
         if (tud_hid_ready()) {
             reportHID_t<int16_t> rpt;
             rpt.id = 1;
@@ -493,21 +499,24 @@ extern "C" void ffb_init_storage_early(void) {
                            FLASH_FLAG_PGSERR | FLASH_FLAG_PGPERR);
     s_boot_ee_init_rc = EE_Init();
 
-    // Cookie de versão de layout. Se EE foi formatada por uma versão antiga
-    // do firmware com layout diferente, os dados velhos NÃO devem ser
-    // interpretados como válidos. Lê ADR_FLASH_VERSION; se não bater com
-    // EE_LAYOUT_VERSION, formata. Também trata EE_Init failed.
+    // Cookie de versão de layout. Layout 0x0004 pode migrar sem formatar:
+    // os dois novos endereços HEF não alteram o significado dos dados antigos.
+    // Outras versões incompatíveis ainda são formatadas como antes.
     {
         uint16_t stored_version = 0;
         uint16_t rc = EE_ReadVariable(ADR_FLASH_VERSION, &stored_version);
+        bool can_migrate = s_boot_ee_init_rc == 0 && rc == 0
+                        && stored_version == EE_LAYOUT_VERSION_PREV;
         bool needs_format = (s_boot_ee_init_rc != 0) ||
                             (rc == NO_VALID_PAGE) ||
-                            (rc == 0 && stored_version != EE_LAYOUT_VERSION);
+                            (rc == 0 && stored_version != EE_LAYOUT_VERSION && !can_migrate);
         if (needs_format) {
             __HAL_FLASH_CLEAR_FLAG(FLASH_FLAG_EOP    | FLASH_FLAG_OPERR  |
                                    FLASH_FLAG_WRPERR | FLASH_FLAG_PGAERR |
                                    FLASH_FLAG_PGSERR | FLASH_FLAG_PGPERR);
             EE_Format();
+            EE_WriteVariable(ADR_FLASH_VERSION, EE_LAYOUT_VERSION);
+        } else if (can_migrate) {
             EE_WriteVariable(ADR_FLASH_VERSION, EE_LAYOUT_VERSION);
         }
     }
@@ -1095,7 +1104,7 @@ extern "C" int ffb_save_flash(void) {
         }
     }
 
-    // Phase 4.x — GPIO inputs config (12 writes: 3 entries × 4 GPIOs)
+    // Phase 4.x — GPIO inputs and HEF4021 configuration
     {
         int g_writes = 0, g_errors = 0;
         gpio_inputs_save(&g_writes, &g_errors);

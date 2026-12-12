@@ -49,6 +49,11 @@ namespace OdriveWheel.SimHubPlugin
             "sys.vbusdiv",
             "axis.maxtorque",
             "fx.master",
+            "gpio.mode",
+            "t300.status",
+            "t300.enable",
+            "t300.mask",
+            "t300.invert",
         };
 
         /// <summary>A read known to change nothing: an ODrive "r" of one valid path, which only reads a property

@@ -118,6 +118,7 @@ CPP_SOURCES_LOCAL = \
   src/UsbHidHandler.cpp \
   src/PersistentStorage.cpp \
   src/gpio_inputs.cpp \
+  src/t300_buttons.cpp \
   src/gpio_axis_proc.cpp \
   src/cthread.cpp \
   src/cmutex.cpp \

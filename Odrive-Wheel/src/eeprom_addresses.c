@@ -25,4 +25,6 @@ const uint16_t VirtAddVarTab[NB_OF_VAR] = {
     ADR_GPIO_AXIS_FREQ_X10,
     // EQ por banda (gains em décimos de dB)
     ADR_AXIS_EQ_WEIGHT, ADR_AXIS_EQ_CHASSIS, ADR_AXIS_EQ_ROAD,
+    // Máscara dos 24 botões HEF4021BT
+    ADR_T300_MASK_LO, ADR_T300_MASK_HI,
 };

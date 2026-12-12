@@ -6,7 +6,7 @@
 //   GPIO 2 = PA1 (ADC1_IN1)    — button OU axis
 //   GPIO 3 = PA2 (ADC1_IN2)    — button OU axis
 //   GPIO 4 = PA3 (ADC1_IN3)    — button OU axis
-//   GPIO 6 = PB2 (sem ADC)     — APENAS button (digital only)
+//   GPIO 6 = PB2 (sem ADC)     — button, Zero Wheel ou PL dos HEF4021BT
 //
 // Modos por pino (cfg armazenada em EE):
 //   0 = disabled (pino não é tocado)
@@ -15,6 +15,7 @@
 //                 rpt.RX/RY/RZ/Slider conforme idx) — só GPIOs 1-4
 //   3 = zerowheel(digital input, pull-up interno; edge-detect high→low
 //                 chama ffb_axis_zeroenc() — zera posição do volante)
+//   4 = 3xHEF4021BT (GPIO 6 somente; PB2 controla PL)
 //
 // Leitura: chamada gpio_inputs_update_report() é feita pelo ffb_thread
 // a 1 kHz dentro de tud_hid_ready() — popula buttons + axes diretamente
@@ -46,6 +47,8 @@ extern "C" {
 // atual em RAM (igual ao botão "Zero wheel position" do tool). NÃO
 // persiste em flash automaticamente — só com sys.save! explícito.
 #define GPIO_INPUT_ZEROWHEEL  3
+// GPIO 6 only: PL owns PB2 while the 3xHEF4021BT register chain is selected.
+#define GPIO_INPUT_HEF4021    4
 
 // Quantos GPIOs gerenciamos. Indexados internamente como 0..4
 // (= GPIO 1, 2, 3, 4, 6 — note o salto, GPIO 5 não existe externamente

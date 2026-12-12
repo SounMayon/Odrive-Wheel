@@ -1,0 +1,1500 @@
+diff --git a/ODrive-fw-v0.5.6/ODrive-fw-v0.5.6/Firmware/Drivers/STM32/stm32_spi_arbiter.cpp b/ODrive-fw-v0.5.6/ODrive-fw-v0.5.6/Firmware/Drivers/STM32/stm32_spi_arbiter.cpp
+index abbb7cb..2d82f3b 100644
+--- a/ODrive-fw-v0.5.6/ODrive-fw-v0.5.6/Firmware/Drivers/STM32/stm32_spi_arbiter.cpp
++++ b/ODrive-fw-v0.5.6/ODrive-fw-v0.5.6/Firmware/Drivers/STM32/stm32_spi_arbiter.cpp
+@@ -143,6 +143,56 @@ bool Stm32SpiArbiter::transfer(SPI_InitTypeDef config, Stm32Gpio ncs_gpio, const
+     return st == HAL_OK;
+ }
+ 
++bool Stm32SpiArbiter::transfer_latch_high(SPI_InitTypeDef config,
++                                           Stm32Gpio latch_gpio,
++                                           uint8_t* rx_buf,
++                                           size_t length,
++                                           uint32_t latch_high_us,
++                                           uint32_t timeout_ms) {
++    if (!hspi_ || !latch_gpio || !rx_buf || length == 0 || length > 0xFFFFU) {
++        return false;
++    }
++    if (__atomic_exchange_n(&in_transfer_, true, __ATOMIC_ACQUIRE)) {
++        return false;
++    }
++
++    bool queued_transfer = false;
++    CRITICAL_SECTION() {
++        queued_transfer = (task_list_ != nullptr);
++    }
++    if (queued_transfer || HAL_SPI_GetState(hspi_) != HAL_SPI_STATE_READY) {
++        latch_gpio.write(true);
++        __atomic_store_n(&in_transfer_, false, __ATOMIC_RELEASE);
++        return false;
++    }
++
++    // Keep the board's GPIO, DMA and IRQ setup intact. Only update the SPI
++    // protocol registers, as the regular polled transfer() does.
++    if (!equals(config, hspi_->Init)) {
++        __HAL_SPI_DISABLE(hspi_);
++        hspi_->Init = config;
++        WRITE_REG(hspi_->Instance->CR1,
++                  (config.Mode | config.Direction | config.DataSize |
++                   config.CLKPolarity | config.CLKPhase | (config.NSS & SPI_CR1_SSM) |
++                   config.BaudRatePrescaler | config.FirstBit | config.CRCCalculation));
++        WRITE_REG(hspi_->Instance->CR2,
++                  (((config.NSS >> 16U) & SPI_CR2_SSOE) | config.TIMode));
++        __HAL_SPI_ENABLE(hspi_);
++    }
++
++    latch_gpio.write(true);
++    if (latch_high_us != 0) delay_us(latch_high_us);
++    latch_gpio.write(false);
++    delay_us(3);
++
++    const HAL_StatusTypeDef status = HAL_SPI_Receive(
++        hspi_, rx_buf, (uint16_t)length, timeout_ms);
++
++    latch_gpio.write(true);
++    __atomic_store_n(&in_transfer_, false, __ATOMIC_RELEASE);
++    return status == HAL_OK;
++}
++
+ void Stm32SpiArbiter::on_complete() {
+     if (!task_list_) {
+         return; // this should not happen
+diff --git a/ODrive-fw-v0.5.6/ODrive-fw-v0.5.6/Firmware/Drivers/STM32/stm32_spi_arbiter.hpp b/ODrive-fw-v0.5.6/ODrive-fw-v0.5.6/Firmware/Drivers/STM32/stm32_spi_arbiter.hpp
+index e38bb87..3cb07ad 100644
+--- a/ODrive-fw-v0.5.6/ODrive-fw-v0.5.6/Firmware/Drivers/STM32/stm32_spi_arbiter.hpp
++++ b/ODrive-fw-v0.5.6/ODrive-fw-v0.5.6/Firmware/Drivers/STM32/stm32_spi_arbiter.hpp
+@@ -78,6 +78,12 @@ public:
+      */
+     bool transfer(SPI_InitTypeDef config, Stm32Gpio ncs_gpio, const uint8_t* tx_buf, uint8_t* rx_buf, size_t length, uint32_t timeout_ms);
+ 
++    // Load a parallel shift-register chain (active-HIGH PL) and read it while
++    // holding the same guard used by the shared SPI encoder transfers.
++    bool transfer_latch_high(SPI_InitTypeDef config, Stm32Gpio latch_gpio,
++                             uint8_t* rx_buf, size_t length,
++                             uint32_t latch_high_us, uint32_t timeout_ms);
++
+     /**
+      * @brief Completion method to be called from HAL_SPI_TxCpltCallback,
+      * HAL_SPI_RxCpltCallback and HAL_SPI_TxRxCpltCallback.
+@@ -97,4 +103,4 @@ private:
+     volatile bool in_transfer_ = false;
+ };
+ 
+-#endif // __STM32_SPI_ARBITER_HPP
+\ No newline at end of file
++#endif // __STM32_SPI_ARBITER_HPP
+diff --git a/Odrive-Wheel/Makefile b/Odrive-Wheel/Makefile
+index 1df156a..33b87bb 100644
+--- a/Odrive-Wheel/Makefile
++++ b/Odrive-Wheel/Makefile
+@@ -118,6 +118,7 @@ CPP_SOURCES_LOCAL = \
+   src/UsbHidHandler.cpp \
+   src/PersistentStorage.cpp \
+   src/gpio_inputs.cpp \
++  src/t300_buttons.cpp \
+   src/gpio_axis_proc.cpp \
+   src/cthread.cpp \
+   src/cmutex.cpp \
+diff --git a/Odrive-Wheel/inc/eeprom_addresses.h b/Odrive-Wheel/inc/eeprom_addresses.h
+index 9cde2d1..38bfff3 100644
+--- a/Odrive-Wheel/inc/eeprom_addresses.h
++++ b/Odrive-Wheel/inc/eeprom_addresses.h
+@@ -16,7 +16,9 @@
+ //   0x0002 — layout movido pra S1/S2 (16K pages) após colisão com ODrive NVM
+ //   0x0003 — adicionados ADR_GPIO_AXIS_FLAGS + ADR_GPIO_AXIS_FREQ_X10 (NB_OF_VAR 45→47)
+ //   0x0004 — adicionados ADR_AXIS_EQ_WEIGHT/CHASSIS/ROAD (NB_OF_VAR 47→50)
+-#define EE_LAYOUT_VERSION       0x0004
++//   0x0005 — adicionados ADR_T300_MASK_LO/HI (NB_OF_VAR 50→52)
++#define EE_LAYOUT_VERSION       0x0005
++#define EE_LAYOUT_VERSION_PREV  0x0004
+ 
+ // System / meta
+ #define ADR_SYSTEM_MARKER       0x0001
+@@ -78,6 +80,11 @@
+ #define ADR_GPIO6_CFG           0x025C
+ #define ADR_GPIO6_AMIN          0x025D
+ #define ADR_GPIO6_AMAX          0x025E
++// Bits reservados de ADR_GPIO6_CFG para o modo 3xHEF4021BT. Os modos 0..3
++// existentes mantêm o mesmo significado.
++#define GPIO6_CFG_HEF4021_MODE       0x0200
++#define GPIO6_CFG_HEF4021_ENABLED    0x0400
++#define GPIO6_CFG_HEF4021_MASK_VALID 0x1000
+ 
+ // Hardware (Phase 4.x): divisor de tensão pro VBUS sense.
+ // Default 19 (MKS XDrive Mini). ODrive v3.6 oficial = 11. Range válido 1-50.
+@@ -98,10 +105,14 @@
+ #define ADR_AXIS_EQ_CHASSIS     0x0273
+ #define ADR_AXIS_EQ_ROAD        0x0274
+ 
+-// 50 entradas: 4 system + 7 ffb + 12 axis (10 + 2 ZEROOFS) + 5 odrive
++// Máscara persistente dos 24 botões HEF4021BT.
++#define ADR_T300_MASK_LO        0x0275
++#define ADR_T300_MASK_HI        0x0276
++
++// 52 entradas: 4 system + 7 ffb + 13 axis (11 + 2 ZEROOFS) + 5 odrive
+ //             + 15 gpio (5 pinos × 3 campos) + 1 vbus_divider + 2 axis_proc
+-//             + 3 axis_eq
+-#define NB_OF_VAR 50
++//             + 3 axis_eq + 2 T300 masks
++#define NB_OF_VAR 52
+ extern const uint16_t VirtAddVarTab[NB_OF_VAR];
+ 
+ #endif
+diff --git a/Odrive-Wheel/inc/gpio_inputs.h b/Odrive-Wheel/inc/gpio_inputs.h
+index 1fd05a0..4069eb7 100644
+--- a/Odrive-Wheel/inc/gpio_inputs.h
++++ b/Odrive-Wheel/inc/gpio_inputs.h
+@@ -6,7 +6,7 @@
+ //   GPIO 2 = PA1 (ADC1_IN1)    — button OU axis
+ //   GPIO 3 = PA2 (ADC1_IN2)    — button OU axis
+ //   GPIO 4 = PA3 (ADC1_IN3)    — button OU axis
+-//   GPIO 6 = PB2 (sem ADC)     — APENAS button (digital only)
++//   GPIO 6 = PB2 (sem ADC)     — button, Zero Wheel ou PL dos HEF4021BT
+ //
+ // Modos por pino (cfg armazenada em EE):
+ //   0 = disabled (pino não é tocado)
+@@ -15,6 +15,7 @@
+ //                 rpt.RX/RY/RZ/Slider conforme idx) — só GPIOs 1-4
+ //   3 = zerowheel(digital input, pull-up interno; edge-detect high→low
+ //                 chama ffb_axis_zeroenc() — zera posição do volante)
++//   4 = 3xHEF4021BT (GPIO 6 somente; PB2 controla PL)
+ //
+ // Leitura: chamada gpio_inputs_update_report() é feita pelo ffb_thread
+ // a 1 kHz dentro de tud_hid_ready() — popula buttons + axes diretamente
+@@ -46,6 +47,8 @@ extern "C" {
+ // atual em RAM (igual ao botão "Zero wheel position" do tool). NÃO
+ // persiste em flash automaticamente — só com sys.save! explícito.
+ #define GPIO_INPUT_ZEROWHEEL  3
++// GPIO 6 only: PL owns PB2 while the 3xHEF4021BT register chain is selected.
++#define GPIO_INPUT_HEF4021    4
+ 
+ // Quantos GPIOs gerenciamos. Indexados internamente como 0..4
+ // (= GPIO 1, 2, 3, 4, 6 — note o salto, GPIO 5 não existe externamente
+diff --git a/Odrive-Wheel/inc/t300_buttons.h b/Odrive-Wheel/inc/t300_buttons.h
+new file mode 100644
+index 0000000..9b9a440
+--- /dev/null
++++ b/Odrive-Wheel/inc/t300_buttons.h
+@@ -0,0 +1,31 @@
++#ifndef T300_BUTTONS_H_
++#define T300_BUTTONS_H_
++
++#include <stdbool.h>
++#include <stdint.h>
++
++#define T300_BUTTON_MASK 0x00FFFFFFUL
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++void t300_buttons_init(void);
++bool t300_buttons_update(void);
++bool t300_buttons_is_enabled(void);
++bool t300_buttons_set_enabled(bool enabled);
++uint32_t t300_buttons_get_mask(void);
++void t300_buttons_set_mask(uint32_t mask);
++uint32_t t300_buttons_get_state(void);
++uint32_t t300_buttons_get_raw_frame(void);
++uint32_t t300_buttons_get_error_count(void);
++uint32_t t300_buttons_get_success_count(void);
++int t300_buttons_save(int *writes_out, int *errors_out);
++void t300_buttons_merge_hid(uint64_t *buttons);
++bool t300_buttons_is_reading(void);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif // T300_BUTTONS_H_
+diff --git a/Odrive-Wheel/src/cmd_table.cpp b/Odrive-Wheel/src/cmd_table.cpp
+index 9ef382e..f1f64de 100644
+--- a/Odrive-Wheel/src/cmd_table.cpp
++++ b/Odrive-Wheel/src/cmd_table.cpp
+@@ -263,6 +263,7 @@ static int h_safe_status(uint8_t, CmdType t, const char*, char *r, size_t s) {
+ // eixo 0-3), invert (0/1), amin/amax (0-4095, só axis), cur (read-only).
+ extern "C" {
+ #include "gpio_inputs.h"
++#include "t300_buttons.h"
+ }
+ 
+ static int h_gpio_mode(uint8_t inst, CmdType t, const char *v, char *r, size_t s) {
+@@ -271,7 +272,7 @@ static int h_gpio_mode(uint8_t inst, CmdType t, const char *v, char *r, size_t s
+         return 0;
+     } else if (t == CMD_TYPE_SET) {
+         long val = parse_long(v, -1);
+-        if (val < 0 || val > GPIO_INPUT_ZEROWHEEL) return -1;
++        if (val < 0 || val > GPIO_INPUT_HEF4021) return -1;
+         if (gpio_inputs_set_mode(inst, (uint8_t)val) != 0) return -1;
+         snprintf(r, s, "%ld", val);
+         return 0;
+@@ -345,6 +346,65 @@ static int h_gpio_filt(uint8_t inst, CmdType t, const char*, char *r, size_t s)
+     return 0;
+ }
+ 
++// T300 / HEF4021BT — polling só é permitido quando GPIO 6 está no modo HEF.
++static int h_t300_enable(uint8_t, CmdType t, const char *v, char *r, size_t s) {
++    if (t == CMD_TYPE_GET) {
++        snprintf(r, s, "%u", t300_buttons_is_enabled() ? 1U : 0U);
++        return 0;
++    }
++    if (t == CMD_TYPE_SET) {
++        long enabled = parse_long(v, -1);
++        if (enabled < 0 || enabled > 1 || !t300_buttons_set_enabled(enabled == 1)) return -1;
++        snprintf(r, s, "%ld", enabled);
++        return 0;
++    }
++    return -1;
++}
++
++static int h_t300_mask(uint8_t, CmdType t, const char *v, char *r, size_t s) {
++    if (t == CMD_TYPE_GET) {
++        snprintf(r, s, "0x%06lX", (unsigned long)t300_buttons_get_mask());
++        return 0;
++    }
++    if (t == CMD_TYPE_SET) {
++        char *end = nullptr;
++        unsigned long mask = strtoul(v, &end, 0);
++        if (end == v || !end || *end != '\0' || mask > T300_BUTTON_MASK) return -1;
++        t300_buttons_set_mask((uint32_t)mask);
++        snprintf(r, s, "0x%06lX", mask);
++        return 0;
++    }
++    return -1;
++}
++
++static int h_t300_invert(uint8_t, CmdType t, const char *v, char *r, size_t s) {
++    if (t == CMD_TYPE_GET) {
++        snprintf(r, s, "%u", (unsigned)gpio_inputs_get_invert(6));
++        return 0;
++    }
++    if (t == CMD_TYPE_SET) {
++        long invert = parse_long(v, -1);
++        if (invert < 0 || invert > 1 || gpio_inputs_set_invert(6, (uint8_t)invert) != 0) return -1;
++        snprintf(r, s, "%ld", invert);
++        return 0;
++    }
++    return -1;
++}
++
++static int h_t300_status(uint8_t, CmdType t, const char*, char *r, size_t s) {
++    if (t != CMD_TYPE_GET) return -1;
++    snprintf(r, s, "mode=%u en=%u inv=%u mask=%06lX raw=%06lX state=%06lX ok=%lu err=%lu",
++             (unsigned)gpio_inputs_get_mode(6),
++             t300_buttons_is_enabled() ? 1U : 0U,
++             (unsigned)gpio_inputs_get_invert(6),
++             (unsigned long)t300_buttons_get_mask(),
++             (unsigned long)t300_buttons_get_raw_frame(),
++             (unsigned long)t300_buttons_get_state(),
++             (unsigned long)t300_buttons_get_success_count(),
++             (unsigned long)t300_buttons_get_error_count());
++    return 0;
++}
++
+ // sys.reboot — Configurator às vezes oferece botão. Stub respondendo OK
+ // (nao reboota de verdade pra evitar perda de estado durante probe).
+ static int h_sys_reboot(uint8_t, CmdType t, const char*, char *r, size_t s) {
+@@ -1112,14 +1172,18 @@ const CmdEntry cmdtable[] = {
+     { "sys",   "eeformat",     h_sys_eeformat },      // EEPROM force format (escape hatch)
+     { "safe",  "status",       h_safe_status },       // [pkgS] flash guard state (read-only)
+     { "sys",   "vbusdiv",      h_sys_vbusdiv },       // VBUS voltage divider (1-50)
+-    // GPIO inputs (1-4) — sintaxe: gpio.<inst>.<field>
+-    { "gpio",  "mode",         h_gpio_mode },         // 0/1/2/3 = off/button/axis/zerowheel
++    // GPIO inputs (1-4 e 6) — sintaxe: gpio.<inst>.<field>
++    { "gpio",  "mode",         h_gpio_mode },         // 0/1/2/3/4; modo 4 só no GPIO 6
+     { "gpio",  "idx",          h_gpio_idx },          // 0-63 botão, 0-3 eixo
+     { "gpio",  "invert",       h_gpio_invert },       // 0/1
+     { "gpio",  "amin",         h_gpio_amin },         // 0-4095 (só axis)
+     { "gpio",  "amax",         h_gpio_amax },         // 0-4095 (só axis)
+     { "gpio",  "cur",          h_gpio_cur },          // raw atual (debug/UI)
+     { "gpio",  "filt",         h_gpio_filt },         // último valor filtrado (debug/UI)
++    { "t300",  "enable",       h_t300_enable },       // polling só com gpio.6.mode=4
++    { "t300",  "mask",         h_t300_mask },         // máscara individual de 24 bits
++    { "t300",  "invert",       h_t300_invert },       // usa a polaridade já persistida do GPIO 6
++    { "t300",  "status",       h_t300_status },       // estado e contadores
+     { "sys",   "reboot",       h_sys_reboot },        // reset chip
+     { "sys",   "uptime",       h_sys_uptime },
+     { "sys",   "ping",         h_sys_ping },
+diff --git a/Odrive-Wheel/src/eeprom_addresses.c b/Odrive-Wheel/src/eeprom_addresses.c
+index 21125bb..d59d67c 100644
+--- a/Odrive-Wheel/src/eeprom_addresses.c
++++ b/Odrive-Wheel/src/eeprom_addresses.c
+@@ -25,4 +25,6 @@ const uint16_t VirtAddVarTab[NB_OF_VAR] = {
+     ADR_GPIO_AXIS_FREQ_X10,
+     // EQ por banda (gains em décimos de dB)
+     ADR_AXIS_EQ_WEIGHT, ADR_AXIS_EQ_CHASSIS, ADR_AXIS_EQ_ROAD,
++    // Máscara dos 24 botões HEF4021BT
++    ADR_T300_MASK_LO, ADR_T300_MASK_HI,
+ };
+diff --git a/Odrive-Wheel/src/ffb_task.cpp b/Odrive-Wheel/src/ffb_task.cpp
+index d9737e8..f2e403d 100644
+--- a/Odrive-Wheel/src/ffb_task.cpp
++++ b/Odrive-Wheel/src/ffb_task.cpp
+@@ -24,6 +24,7 @@
+ 
+ extern "C" {
+ #include "gpio_inputs.h"
++#include "t300_buttons.h"
+ }
+ 
+ // -------------------- Forward decls dos globals --------------------
+@@ -394,6 +395,11 @@ static void ffb_thread(void *arg) {
+             if (vbus < s_vbus_min) s_vbus_min = vbus;
+         }
+ 
++        // Poll 3xHEF4021BT through the shared SPI arbiter (200 Hz internally).
++        // A busy transaction is rejected; if the encoder preempts an active
++        // transfer, its current sample can be skipped for the bounded SPI window.
++        t300_buttons_update();
++
+         if (tud_hid_ready()) {
+             reportHID_t<int16_t> rpt;
+             rpt.id = 1;
+@@ -493,22 +499,25 @@ extern "C" void ffb_init_storage_early(void) {
+                            FLASH_FLAG_PGSERR | FLASH_FLAG_PGPERR);
+     s_boot_ee_init_rc = EE_Init();
+ 
+-    // Cookie de versão de layout. Se EE foi formatada por uma versão antiga
+-    // do firmware com layout diferente, os dados velhos NÃO devem ser
+-    // interpretados como válidos. Lê ADR_FLASH_VERSION; se não bater com
+-    // EE_LAYOUT_VERSION, formata. Também trata EE_Init failed.
++    // Cookie de versão de layout. Layout 0x0004 pode migrar sem formatar:
++    // os dois novos endereços HEF não alteram o significado dos dados antigos.
++    // Outras versões incompatíveis ainda são formatadas como antes.
+     {
+         uint16_t stored_version = 0;
+         uint16_t rc = EE_ReadVariable(ADR_FLASH_VERSION, &stored_version);
++        bool can_migrate = s_boot_ee_init_rc == 0 && rc == 0
++                        && stored_version == EE_LAYOUT_VERSION_PREV;
+         bool needs_format = (s_boot_ee_init_rc != 0) ||
+                             (rc == NO_VALID_PAGE) ||
+-                            (rc == 0 && stored_version != EE_LAYOUT_VERSION);
++                            (rc == 0 && stored_version != EE_LAYOUT_VERSION && !can_migrate);
+         if (needs_format) {
+             __HAL_FLASH_CLEAR_FLAG(FLASH_FLAG_EOP    | FLASH_FLAG_OPERR  |
+                                    FLASH_FLAG_WRPERR | FLASH_FLAG_PGAERR |
+                                    FLASH_FLAG_PGSERR | FLASH_FLAG_PGPERR);
+             EE_Format();
+             EE_WriteVariable(ADR_FLASH_VERSION, EE_LAYOUT_VERSION);
++        } else if (can_migrate) {
++            EE_WriteVariable(ADR_FLASH_VERSION, EE_LAYOUT_VERSION);
+         }
+     }
+     HAL_FLASH_Lock();
+@@ -1095,7 +1104,7 @@ extern "C" int ffb_save_flash(void) {
+         }
+     }
+ 
+-    // Phase 4.x — GPIO inputs config (12 writes: 3 entries × 4 GPIOs)
++    // Phase 4.x — GPIO inputs and HEF4021 configuration
+     {
+         int g_writes = 0, g_errors = 0;
+         gpio_inputs_save(&g_writes, &g_errors);
+diff --git a/Odrive-Wheel/src/gpio_inputs.cpp b/Odrive-Wheel/src/gpio_inputs.cpp
+index d4cfce1..b4c1cb9 100644
+--- a/Odrive-Wheel/src/gpio_inputs.cpp
++++ b/Odrive-Wheel/src/gpio_inputs.cpp
+@@ -5,6 +5,7 @@
+ #include "gpio_inputs.h"
+ #include "eeprom_addresses.h"
+ #include "flash_helpers.h"
++#include "t300_buttons.h"
+ #include "stm32f4xx_hal.h"
+ 
+ // Não dá pra incluir low_level.h direto: ele declara funções com Stm32Gpio
+@@ -82,11 +83,19 @@ static const uint16_t s_addr_amin[GPIO_INPUTS_COUNT] = { ADR_GPIO1_AMIN, ADR_GPI
+ static const uint16_t s_addr_amax[GPIO_INPUTS_COUNT] = { ADR_GPIO1_AMAX, ADR_GPIO2_AMAX, ADR_GPIO3_AMAX, ADR_GPIO4_AMAX, ADR_GPIO6_AMAX };
+ 
+ // Empacota mode/idx/invert em uint16
+-static inline uint16_t pack_cfg(uint8_t mode, uint8_t idx, uint8_t invert) {
+-    return (uint16_t)((mode & 0x03) | ((idx & 0x3F) << 2) | ((invert & 1) << 8));
++static inline uint16_t pack_cfg(uint8_t mode, uint8_t idx, uint8_t invert, bool gpio6) {
++    uint16_t packed = (uint16_t)((mode & 0x03) | ((idx & 0x3F) << 2) | ((invert & 1) << 8));
++    if (gpio6) {
++        if (mode == GPIO_INPUT_HEF4021) packed |= GPIO6_CFG_HEF4021_MODE;
++        if (mode == GPIO_INPUT_HEF4021 && t300_buttons_is_enabled())
++            packed |= GPIO6_CFG_HEF4021_ENABLED;
++        packed |= GPIO6_CFG_HEF4021_MASK_VALID;
++    }
++    return packed;
+ }
+-static inline void unpack_cfg(uint16_t p, uint8_t *mode, uint8_t *idx, uint8_t *invert) {
+-    *mode   = (uint8_t)(p & 0x03);
++static inline void unpack_cfg(uint16_t p, uint8_t *mode, uint8_t *idx, uint8_t *invert, bool gpio6) {
++    *mode   = (gpio6 && (p & GPIO6_CFG_HEF4021_MODE))
++            ? GPIO_INPUT_HEF4021 : (uint8_t)(p & 0x03);
+     *idx    = (uint8_t)((p >> 2) & 0x3F);
+     *invert = (uint8_t)((p >> 8) & 1);
+ }
+@@ -113,6 +122,15 @@ static void apply_pin_mode(int idx0) {
+             init.Pull = GPIO_NOPULL;
+             HAL_GPIO_Init(p->port, &init);
+             break;
++        case GPIO_INPUT_HEF4021:
++            // PL fica alto em repouso: carrega as entradas paralelas e mantém
++            // desabilitado um buffer de MISO controlado por PL.
++            HAL_GPIO_WritePin(p->port, p->pin, GPIO_PIN_SET);
++            init.Mode = GPIO_MODE_OUTPUT_PP;
++            init.Pull = GPIO_NOPULL;
++            HAL_GPIO_Init(p->port, &init);
++            HAL_GPIO_WritePin(p->port, p->pin, GPIO_PIN_SET);
++            break;
+         case GPIO_INPUT_DISABLED:
+         default:
+             // Phase 4.x fix: quando DISABLED, NÃO reconfigurar o pino. Preserva
+@@ -142,9 +160,9 @@ extern "C" void gpio_inputs_init(void) {
+     for (int i = 0; i < GPIO_INPUTS_COUNT; i++) {
+         if (Flash_Read(s_addr_cfg[i], &v, false) && v != 0xFFFF) {
+             uint8_t m, idx, inv;
+-            unpack_cfg(v, &m, &idx, &inv);
+-            // Sanity: mode válido (0..3 = DISABLED, BUTTON, AXIS, ZEROWHEEL)
+-            if (m <= GPIO_INPUT_ZEROWHEEL) {
++            unpack_cfg(v, &m, &idx, &inv, i == 4);
++            // Mode 4 é exclusivo do GPIO 6; os modos antigos continuam intactos.
++            if (m <= GPIO_INPUT_ZEROWHEEL || (i == 4 && m == GPIO_INPUT_HEF4021)) {
+                 s_cfg[i].mode = m;
+                 s_cfg[i].idx = idx;
+                 s_cfg[i].invert = inv;
+@@ -158,6 +176,8 @@ extern "C" void gpio_inputs_init(void) {
+         }
+     }
+ 
++    t300_buttons_init();
++
+     // Configura todos os pinos baseado no cfg final
+     for (int i = 0; i < GPIO_INPUTS_COUNT; i++) {
+         apply_pin_mode(i);
+@@ -169,13 +189,17 @@ extern "C" int gpio_inputs_save(int *writes_out, int *errors_out) {
+     int writes = 0, errors = 0;
+     for (int i = 0; i < GPIO_INPUTS_COUNT; i++) {
+         if (!Flash_Write(s_addr_cfg[i],
+-                          pack_cfg(s_cfg[i].mode, s_cfg[i].idx, s_cfg[i].invert))) errors++;
++                          pack_cfg(s_cfg[i].mode, s_cfg[i].idx, s_cfg[i].invert, i == 4))) errors++;
+         writes++;
+         if (!Flash_Write(s_addr_amin[i], s_cfg[i].amin)) errors++;
+         writes++;
+         if (!Flash_Write(s_addr_amax[i], s_cfg[i].amax)) errors++;
+         writes++;
+     }
++    int t300_writes = 0, t300_errors = 0;
++    t300_buttons_save(&t300_writes, &t300_errors);
++    writes += t300_writes;
++    errors += t300_errors;
+     if (writes_out) *writes_out = writes;
+     if (errors_out) *errors_out = errors;
+     return errors == 0 ? 1 : 0;
+@@ -275,6 +299,7 @@ extern "C" void gpio_inputs_update_report(uint64_t *buttons,
+         }
+         // GPIO_INPUT_DISABLED: nothing
+     }
++    t300_buttons_merge_hid(buttons);
+ }
+ 
+ // -------------------- Setters/getters pra ASCII --------------------
+@@ -290,13 +315,29 @@ extern "C" uint8_t gpio_inputs_get_mode(uint8_t inst) {
+ }
+ extern "C" int gpio_inputs_set_mode(uint8_t inst, uint8_t mode) {
+     int i = idx0_from_inst(inst);
+-    if (i < 0 || mode > GPIO_INPUT_ZEROWHEEL) return -1;
++    if (i < 0 || mode > GPIO_INPUT_HEF4021) return -1;
++    if (mode == GPIO_INPUT_HEF4021 && i != 4) return -1;
+     // Bloqueia mode=AXIS em pinos sem ADC (ex: GPIO 6 = PB2).
+     // ZEROWHEEL é digital → funciona em qualquer GPIO (com ou sem ADC).
+     if (mode == GPIO_INPUT_AXIS && s_pins[i].adc_channel == GPIO_NO_ADC) return -1;
++    if (i == 4 && s_cfg[i].mode == GPIO_INPUT_HEF4021 && mode != GPIO_INPUT_HEF4021) {
++        t300_buttons_set_enabled(false);
++        if (t300_buttons_is_reading()) return -1;
++    }
+     if (s_cfg[i].mode != mode) {
++        const uint8_t old_mode = s_cfg[i].mode;
++        if (i == 4 && mode == GPIO_INPUT_HEF4021) t300_buttons_set_enabled(false);
+         s_cfg[i].mode = mode;
+-        apply_pin_mode(i);
++        if (i == 4 && old_mode == GPIO_INPUT_HEF4021 && mode == GPIO_INPUT_DISABLED) {
++            GPIO_InitTypeDef init = {};
++            init.Pin = s_pins[i].pin;
++            init.Mode = GPIO_MODE_ANALOG;
++            init.Pull = GPIO_NOPULL;
++            init.Speed = GPIO_SPEED_FREQ_LOW;
++            HAL_GPIO_Init(s_pins[i].port, &init);
++        } else {
++            apply_pin_mode(i);
++        }
+     }
+     return 0;
+ }
+diff --git a/Odrive-Wheel/src/t300_buttons.cpp b/Odrive-Wheel/src/t300_buttons.cpp
+new file mode 100644
+index 0000000..2a72c3c
+--- /dev/null
++++ b/Odrive-Wheel/src/t300_buttons.cpp
+@@ -0,0 +1,221 @@
++#include "t300_buttons.h"
++
++#include "board.h"
++#include "eeprom_addresses.h"
++#include "flash_helpers.h"
++#include "gpio_inputs.h"
++#include "Drivers/STM32/stm32_spi_arbiter.hpp"
++#include "utils.hpp"
++
++extern Stm32SpiArbiter& ext_spi_arbiter;
++
++extern "C" {
++#include "spi.h"
++#include "eeprom.h"
++}
++
++namespace {
++
++const uint32_t T300_POLL_INTERVAL_MS = 5U;
++const uint8_t T300_DEBOUNCE_SAMPLES = 3U;
++const Stm32Gpio s_latch_gpio{GPIOB, GPIO_PIN_2};
++
++volatile uint32_t s_mask = T300_BUTTON_MASK;
++volatile uint32_t s_raw_frame = T300_BUTTON_MASK;
++volatile uint32_t s_state = 0;
++volatile uint32_t s_error_count = 0;
++volatile uint32_t s_success_count = 0;
++volatile bool s_enabled = false;
++volatile bool s_reading = false;
++volatile bool s_reset_debounce = true;
++uint32_t s_last_poll_ms = 0;
++uint32_t s_candidate_state = 0;
++uint8_t s_sample_count[24] = {};
++
++SPI_InitTypeDef make_spi_config(void) {
++    SPI_InitTypeDef config = {};
++    config.Mode = SPI_MODE_MASTER;
++    config.Direction = SPI_DIRECTION_2LINES;
++    config.DataSize = SPI_DATASIZE_8BIT;
++    config.CLKPolarity = SPI_POLARITY_LOW;
++    config.CLKPhase = SPI_PHASE_2EDGE;
++    config.NSS = SPI_NSS_SOFT;
++    config.BaudRatePrescaler = SPI_BAUDRATEPRESCALER_64;
++    config.FirstBit = SPI_FIRSTBIT_LSB;
++    config.TIMode = SPI_TIMODE_DISABLE;
++    config.CRCCalculation = SPI_CRCCALCULATION_DISABLE;
++    config.CRCPolynomial = 10;
++    return config;
++}
++
++uint32_t debounce(uint32_t sample) {
++    uint32_t stable = __atomic_load_n(&s_state, __ATOMIC_ACQUIRE);
++    sample &= T300_BUTTON_MASK;
++
++    for (uint8_t bit = 0; bit < 24; ++bit) {
++        const uint32_t bit_mask = 1UL << bit;
++        const bool sample_set = (sample & bit_mask) != 0;
++        const bool stable_set = (stable & bit_mask) != 0;
++        const bool candidate_set = (s_candidate_state & bit_mask) != 0;
++
++        if (sample_set == stable_set) {
++            s_candidate_state = sample_set ? (s_candidate_state | bit_mask)
++                                           : (s_candidate_state & ~bit_mask);
++            s_sample_count[bit] = 0;
++        } else if (sample_set != candidate_set) {
++            s_candidate_state = sample_set ? (s_candidate_state | bit_mask)
++                                           : (s_candidate_state & ~bit_mask);
++            s_sample_count[bit] = 1;
++        } else if (s_sample_count[bit] < T300_DEBOUNCE_SAMPLES) {
++            ++s_sample_count[bit];
++        }
++
++        if (s_sample_count[bit] >= T300_DEBOUNCE_SAMPLES) {
++            stable = sample_set ? (stable | bit_mask) : (stable & ~bit_mask);
++            s_sample_count[bit] = 0;
++        }
++    }
++    return stable;
++}
++
++bool write_if_changed(uint16_t address, uint16_t value) {
++    uint16_t current = 0xFFFFU;
++    if (Flash_Read(address, &current, false) && current == value) return true;
++    return Flash_Write(address, value);
++}
++
++} // namespace
++
++extern "C" void t300_buttons_init(void) {
++    uint16_t config = 0xFFFFU;
++    uint16_t mask_lo = 0xFFFFU;
++    uint16_t mask_hi = 0xFFFFU;
++    const bool config_valid = Flash_Read(ADR_GPIO6_CFG, &config, false) && config != 0xFFFFU;
++    const bool mask_valid = config_valid
++        && (config & GPIO6_CFG_HEF4021_MASK_VALID) != 0
++        && Flash_Read(ADR_T300_MASK_LO, &mask_lo, false)
++        && Flash_Read(ADR_T300_MASK_HI, &mask_hi, false)
++        && mask_hi <= 0x00FFU;
++
++    uint32_t mask = T300_BUTTON_MASK;
++    if (mask_valid) {
++        mask = ((uint32_t)mask_lo | ((uint32_t)mask_hi << 16)) & T300_BUTTON_MASK;
++    }
++    __atomic_store_n(&s_mask, mask, __ATOMIC_RELEASE);
++    __atomic_store_n(&s_raw_frame, T300_BUTTON_MASK, __ATOMIC_RELEASE);
++    __atomic_store_n(&s_state, 0U, __ATOMIC_RELEASE);
++    __atomic_store_n(&s_error_count, 0U, __ATOMIC_RELEASE);
++    __atomic_store_n(&s_success_count, 0U, __ATOMIC_RELEASE);
++    __atomic_store_n(&s_reading, false, __ATOMIC_RELEASE);
++    __atomic_store_n(&s_reset_debounce, true, __ATOMIC_RELEASE);
++    __atomic_store_n(&s_last_poll_ms, HAL_GetTick(), __ATOMIC_RELEASE);
++
++    const bool enabled = config_valid
++        && (config & GPIO6_CFG_HEF4021_ENABLED) != 0
++        && gpio_inputs_get_mode(6) == GPIO_INPUT_HEF4021;
++    __atomic_store_n(&s_enabled, enabled, __ATOMIC_RELEASE);
++}
++
++extern "C" bool t300_buttons_update(void) {
++    if (!t300_buttons_is_enabled() || gpio_inputs_get_mode(6) != GPIO_INPUT_HEF4021) return false;
++
++    const uint32_t now = HAL_GetTick();
++    const uint32_t last_poll = __atomic_load_n(&s_last_poll_ms, __ATOMIC_ACQUIRE);
++    if ((uint32_t)(now - last_poll) < T300_POLL_INTERVAL_MS) return false;
++    __atomic_store_n(&s_last_poll_ms, now, __ATOMIC_RELEASE);
++
++    if (__atomic_exchange_n(&s_reading, true, __ATOMIC_ACQUIRE)) return false;
++    if (!t300_buttons_is_enabled() || gpio_inputs_get_mode(6) != GPIO_INPUT_HEF4021) {
++        __atomic_store_n(&s_reading, false, __ATOMIC_RELEASE);
++        return false;
++    }
++
++    uint8_t rx[3] = {0, 0, 0};
++    const bool ok = ext_spi_arbiter.transfer_latch_high(
++        make_spi_config(), s_latch_gpio, rx, 3U, 2U, 1U);
++    if (!ok) {
++        __atomic_add_fetch(&s_error_count, 1U, __ATOMIC_RELAXED);
++        __atomic_store_n(&s_reading, false, __ATOMIC_RELEASE);
++        return false;
++    }
++
++    const uint32_t raw = ((uint32_t)rx[0]
++                        | ((uint32_t)rx[1] << 8)
++                        | ((uint32_t)rx[2] << 16)) & T300_BUTTON_MASK;
++    const bool active_high = gpio_inputs_get_invert(6) != 0;
++    const uint32_t decoded = active_high ? raw : ((~raw) & T300_BUTTON_MASK);
++
++    if (__atomic_exchange_n(&s_reset_debounce, false, __ATOMIC_ACQ_REL)) {
++        s_candidate_state = 0;
++        for (uint8_t bit = 0; bit < 24; ++bit) s_sample_count[bit] = 0;
++    }
++
++    if (t300_buttons_is_enabled() && gpio_inputs_get_mode(6) == GPIO_INPUT_HEF4021) {
++        __atomic_store_n(&s_raw_frame, raw, __ATOMIC_RELEASE);
++        __atomic_store_n(&s_state, debounce(decoded), __ATOMIC_RELEASE);
++        __atomic_add_fetch(&s_success_count, 1U, __ATOMIC_RELAXED);
++    }
++    __atomic_store_n(&s_reading, false, __ATOMIC_RELEASE);
++    return true;
++}
++
++extern "C" bool t300_buttons_is_enabled(void) {
++    return __atomic_load_n(&s_enabled, __ATOMIC_ACQUIRE);
++}
++
++extern "C" bool t300_buttons_set_enabled(bool enabled) {
++    if (enabled && gpio_inputs_get_mode(6) != GPIO_INPUT_HEF4021) return false;
++    __atomic_store_n(&s_enabled, enabled, __ATOMIC_RELEASE);
++    __atomic_store_n(&s_state, 0U, __ATOMIC_RELEASE);
++    __atomic_store_n(&s_reset_debounce, true, __ATOMIC_RELEASE);
++    __atomic_store_n(&s_last_poll_ms, HAL_GetTick(), __ATOMIC_RELEASE);
++    return true;
++}
++
++extern "C" uint32_t t300_buttons_get_mask(void) {
++    return __atomic_load_n(&s_mask, __ATOMIC_ACQUIRE) & T300_BUTTON_MASK;
++}
++
++extern "C" void t300_buttons_set_mask(uint32_t mask) {
++    __atomic_store_n(&s_mask, mask & T300_BUTTON_MASK, __ATOMIC_RELEASE);
++}
++
++extern "C" uint32_t t300_buttons_get_state(void) {
++    return __atomic_load_n(&s_state, __ATOMIC_ACQUIRE) & T300_BUTTON_MASK;
++}
++
++extern "C" uint32_t t300_buttons_get_raw_frame(void) {
++    return __atomic_load_n(&s_raw_frame, __ATOMIC_ACQUIRE) & T300_BUTTON_MASK;
++}
++
++extern "C" uint32_t t300_buttons_get_error_count(void) {
++    return __atomic_load_n(&s_error_count, __ATOMIC_RELAXED);
++}
++
++extern "C" uint32_t t300_buttons_get_success_count(void) {
++    return __atomic_load_n(&s_success_count, __ATOMIC_RELAXED);
++}
++
++extern "C" int t300_buttons_save(int *writes_out, int *errors_out) {
++    const uint32_t mask = t300_buttons_get_mask();
++    int errors = 0;
++    int writes = 0;
++    if (!write_if_changed(ADR_T300_MASK_LO, (uint16_t)(mask & 0xFFFFU))) ++errors;
++    ++writes;
++    if (!write_if_changed(ADR_T300_MASK_HI, (uint16_t)((mask >> 16) & 0x00FFU))) ++errors;
++    ++writes;
++    if (writes_out) *writes_out = writes;
++    if (errors_out) *errors_out = errors;
++    return errors == 0 ? 1 : 0;
++}
++
++extern "C" void t300_buttons_merge_hid(uint64_t *buttons) {
++    if (!buttons || !t300_buttons_is_enabled()
++        || gpio_inputs_get_mode(6) != GPIO_INPUT_HEF4021) return;
++    const uint64_t state = (uint64_t)(t300_buttons_get_state() & t300_buttons_get_mask());
++    *buttons |= state << 8;
++}
++
++extern "C" bool t300_buttons_is_reading(void) {
++    return __atomic_load_n(&s_reading, __ATOMIC_ACQUIRE);
++}
+diff --git a/Odrive-Wheel/tools/odrive-wheel.html b/Odrive-Wheel/tools/odrive-wheel.html
+index f318a94..aacb649 100644
+--- a/Odrive-Wheel/tools/odrive-wheel.html
++++ b/Odrive-Wheel/tools/odrive-wheel.html
+@@ -2416,7 +2416,7 @@ const I18N = {
+     'fbt.note':        'Avisos: forças aqui são reais — segure o volante. "Parar tudo" desliga todos os efeitos. Sair da aba também para automaticamente.',
+     // Inputs section (PT)
+     'inputs.title':       'Entradas digitais e analógicas',
+-    'inputs.subtitle':    'GPIOs 1-4 e 6 da MKS XDrive Mini configuráveis como inputs do joystick HID. GPIOs 1-4 suportam Button e Axis (têm ADC); GPIO 6 é digital, só Button.',
++    'inputs.subtitle':    'GPIOs 1-4 e 6 da MKS XDrive Mini configuráveis como inputs do joystick HID. GPIOs 1-4 suportam Button e Axis; GPIO 6 suporta Button, Zero Wheel ou 3xHEF4021BT.',
+     'inputs.gpio_label':  'GPIO',
+     'inputs.mode':        'Modo',
+     'inputs.mode_off':    'Desligado',
+@@ -2424,6 +2424,7 @@ const I18N = {
+     'inputs.mode_axis':   'Eixo',
+     'inputs.mode_thermistor': 'Termistor (NTC)',
+     'inputs.mode_zerowheel':  'Zero Wheel',
++    'inputs.mode_hef4021':    '3xHEF4021BT',
+     'inputs.button_idx':  'Botão #',
+     'inputs.axis_idx':    'Eixo',
+     'inputs.invert':      'Inverter',
+@@ -2460,6 +2461,17 @@ const I18N = {
+     'inputs.thermistor_go_motor':   'Ir pra aba Motor →',
+     'inputs.thermistor_activated':  '🌡 GPIO {n} configurado como NTC do motor. Configure o polinômio e limites na aba Motor.',
+     'inputs.badge_zerowheel':       '🎯 Zero Wheel',
++    'inputs.badge_hef4021':         '3xHEF4021BT',
++    'inputs.hef_title':             '3xHEF4021BT — 24 botões',
++    'inputs.hef_enable':            'Ativar leitura dos registradores (200 Hz)',
++    'inputs.hef_reload':            'Recarregar',
++    'inputs.hef_apply':             'Aplicar máscara',
++    'inputs.hef_status':            'Estado HEF não lido.',
++    'inputs.hef_unsupported':       'Firmware sem suporte HEF4021BT; atualize o firmware para usar este modo.',
++    'inputs.hef_read_error':        'Não foi possível ler a configuração HEF4021BT.',
++    'inputs.hef_apply_ok':          'Máscara e leitura aplicadas na RAM.',
++    'inputs.hef_apply_error':       'O firmware rejeitou a configuração HEF4021BT; o estado foi recarregado.',
++    'inputs.hef_hardware_warning':  '⚠ A saída serial do HEF4021B não é tri-state. Use um buffer tri-state em DATA, habilitado só com PL baixo; mantenha PL alto em repouso. A ligação direta ao MISO do AS5047P pode causar contenção.',
+     'inputs.zerowheel_hint':        '🎯 <b>Zero Wheel</b> — pressionar o botão neste GPIO captura a posição atual como novo centro (igual ao botão Zero do tool). NÃO persiste automaticamente: clique <b>Salvar</b> pra gravar em flash.',
+     // DFU section (PT)
+     'dfu.title': 'Atualização de Firmware via DFU',
+@@ -3430,7 +3442,7 @@ const I18N = {
+     'fbt.note':        'Warnings: forces here are real — hold the wheel. "Stop everything" disables all effects. Leaving the tab also stops them automatically.',
+     // Inputs section (EN)
+     'inputs.title':       'Digital and analog inputs',
+-    'inputs.subtitle':    'MKS XDrive Mini GPIOs 1-4 and 6 configurable as joystick inputs via HID. GPIOs 1-4 support Button and Axis (ADC-capable); GPIO 6 is digital, Button only.',
++    'inputs.subtitle':    'MKS XDrive Mini GPIOs 1-4 and 6 configurable as joystick inputs via HID. GPIOs 1-4 support Button and Axis; GPIO 6 supports Button, Zero Wheel, or 3xHEF4021BT.',
+     'inputs.gpio_label':  'GPIO',
+     'inputs.mode':        'Mode',
+     'inputs.mode_off':    'Off',
+@@ -3438,6 +3450,7 @@ const I18N = {
+     'inputs.mode_axis':   'Axis',
+     'inputs.mode_thermistor': 'Thermistor (NTC)',
+     'inputs.mode_zerowheel':  'Zero Wheel',
++    'inputs.mode_hef4021':    '3xHEF4021BT',
+     'inputs.button_idx':  'Button #',
+     'inputs.axis_idx':    'Axis',
+     'inputs.invert':      'Invert',
+@@ -3474,6 +3487,17 @@ const I18N = {
+     'inputs.thermistor_go_motor':   'Go to Motor tab →',
+     'inputs.thermistor_activated':  '🌡 GPIO {n} configured as motor NTC. Configure the polynomial and limits in the Motor tab.',
+     'inputs.badge_zerowheel':       '🎯 Zero Wheel',
++    'inputs.badge_hef4021':         '3xHEF4021BT',
++    'inputs.hef_title':             '3xHEF4021BT — 24 buttons',
++    'inputs.hef_enable':            'Enable register polling (200 Hz)',
++    'inputs.hef_reload':            'Reload',
++    'inputs.hef_apply':             'Apply mask',
++    'inputs.hef_status':            'HEF state has not been read.',
++    'inputs.hef_unsupported':       'Firmware does not support HEF4021BT; update the firmware to use this mode.',
++    'inputs.hef_read_error':        'Unable to read HEF4021BT settings.',
++    'inputs.hef_apply_ok':          'Mask and polling applied to RAM.',
++    'inputs.hef_apply_error':       'Firmware rejected the HEF4021BT settings; state was reloaded.',
++    'inputs.hef_hardware_warning':  '⚠ The HEF4021B serial output is not tri-state. Put a tri-state buffer on DATA, enabled only while PL is low; keep PL high at idle. A direct connection to AS5047P MISO can cause bus contention.',
+     'inputs.zerowheel_hint':        '🎯 <b>Zero Wheel</b> — pressing the button on this GPIO captures the current position as the new center (same as the Zero button in the tool). Does NOT persist automatically: click <b>Save</b> to write it to flash.',
+     // DFU section (EN)
+     'dfu.title': 'Firmware Update via DFU',
+@@ -5693,6 +5717,30 @@ function buildInputsHTML() {
+     const thermistorOption = hasAdc
+       ? '<option value="3" data-i18n="inputs.mode_thermistor">Thermistor (NTC)</option>'
+       : '';
++    const hefOption = i === 6
++      ? '<option value="5" data-i18n="inputs.mode_hef4021">3xHEF4021BT</option>'
++      : '';
++    const hefPanel = i === 6 ? `
++      <div class="row" data-show-when="hef4021" style="display:block;background:rgba(59,130,246,.08);padding:10px;border-radius:6px;border:1px solid rgba(59,130,246,.3)">
++        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
++          <b data-i18n="inputs.hef_title">3xHEF4021BT — 24 buttons</b>
++          <label style="display:flex;align-items:center;gap:6px;cursor:pointer">
++            <input id="gpio6-hef-enable" type="checkbox" disabled>
++            <span data-i18n="inputs.hef_enable">Enable register polling (200 Hz)</span>
++          </label>
++        </div>
++        <div style="color:var(--warn,#f59e0b);font-size:11px;margin-top:6px" data-i18n="inputs.hef_hardware_warning">
++          ⚠ The HEF4021B data output is not high impedance. Isolate DATA from the AS5047P MISO line before enabling this mode.
++        </div>
++        <div id="gpio6-hef-mask" style="display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:4px;margin-top:8px">
++          ${Array.from({ length: 24 }, (_, bit) => '<label style="display:flex;align-items:center;gap:5px;font-size:12px;padding:3px"><input type="checkbox" data-hef-bit="' + bit + '" disabled><span>Bit ' + String(bit).padStart(2, '0') + ' / HID ' + String(bit + 9).padStart(2, '0') + '</span><span id="gpio6-hef-live-' + bit + '" style="color:var(--muted)">●</span></label>').join('')}
++        </div>
++        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:8px">
++          <button type="button" id="gpio6-hef-reload" disabled data-i18n="inputs.hef_reload">Reload</button>
++          <button type="button" id="gpio6-hef-apply" disabled data-i18n="inputs.hef_apply">Apply mask</button>
++          <span id="gpio6-hef-status" style="font-size:11px;color:var(--muted)" data-i18n="inputs.hef_status">HEF state has not been read.</span>
++        </div>
++      </div>` : '';
+     return `
+     <div class="gpio-card" id="gpio-card-${i}">
+       <h4>
+@@ -5708,6 +5756,7 @@ function buildInputsHTML() {
+           ${axisOption}
+           ${thermistorOption}
+           <option value="4" data-i18n="inputs.mode_zerowheel">Zero Wheel</option>
++          ${hefOption}
+         </select>
+       </div>
+       <div class="row" data-show-when="thermistor" style="background:rgba(245,158,11,.08);padding:8px 10px;border-radius:6px;border:1px solid rgba(245,158,11,.3)">
+@@ -5725,6 +5774,7 @@ function buildInputsHTML() {
+           🎯 <b>Zero Wheel</b> — pressionar o botão neste GPIO captura a posição atual como novo centro (igual ao botão Zero do tool). NÃO persiste automaticamente: clique Salvar pra gravar em flash.
+         </span>
+       </div>
++      ${hefPanel}
+       <div class="row" data-show-when="button">
+         <label data-i18n="inputs.button_idx">Button #</label>
+         <input type="number" min="0" max="63" data-gpio="${i}" data-field="idx-button">
+@@ -5785,7 +5835,7 @@ function buildInputsHTML() {
+     <div class="debug-section" style="grid-column:1/-1;">
+       <h3 data-i18n="inputs.title">Entradas digitais e analógicas</h3>
+       <p style="color:var(--fg-muted);font-size:16px;margin:0;" data-i18n="inputs.subtitle">
+-        GPIOs 1-4 e 6 da MKS XDrive Mini configuráveis como botões/eixos do joystick HID. GPIO 6 só suporta Button (digital).
++        GPIOs 1-4 e 6 da MKS XDrive Mini configuráveis como botões/eixos do joystick HID.
+       </p>
+     </div>
+ 
+@@ -5838,7 +5888,7 @@ function wireInputsTab() {
+   // Modes (UI):
+   //   0=Off, 1=Button, 2=Axis (ADC only),
+   //   3=Thermistor (UI-only, mapped to motor_thermistor),
+-  //   4=Zero Wheel (firmware mode 3, edge-detect trigger → ffb_axis_zeroenc).
++  //   4=Zero Wheel (firmware mode 3), 5=3xHEF4021BT (GPIO 6 only, firmware mode 4).
+   const refreshVisibility = (cardEl, mode) => {
+     cardEl.classList.toggle('active', mode !== '0');
+     cardEl.querySelectorAll('[data-show-when]').forEach(el => {
+@@ -5846,7 +5896,8 @@ function wireInputsTab() {
+       const show = (want === 'button'     && mode === '1')
+                 || (want === 'axis'       && mode === '2')
+                 || (want === 'thermistor' && mode === '3')
+-                || (want === 'zerowheel'  && mode === '4');
++                || (want === 'zerowheel'  && mode === '4')
++                || (want === 'hef4021'    && mode === '5');
+       el.style.display = show ? '' : 'none';
+     });
+     // Badge no header do card
+@@ -5856,6 +5907,7 @@ function wireInputsTab() {
+                 : mode === '2' ? 'inputs.badge_axis'
+                 : mode === '3' ? 'inputs.badge_thermistor'
+                 : mode === '4' ? 'inputs.badge_zerowheel'
++                : mode === '5' ? 'inputs.badge_hef4021'
+                 : 'inputs.badge_off';
+       badge.dataset.i18n = key;
+       badge.textContent = t(key);
+@@ -5890,8 +5942,34 @@ function wireInputsTab() {
+     return await sendCmd(cmd, !isExec).catch(() => null);
+   };
+ 
++  let hefSupported = false;
++  const setHefControls = (mode) => {
++    const enabled = hefSupported && mode === '5';
++    const option = document.querySelector('#gpio-card-6 [data-field="mode"] option[value="5"]');
++    const enable = document.getElementById('gpio6-hef-enable');
++    const reloadButton = document.getElementById('gpio6-hef-reload');
++    const applyButton = document.getElementById('gpio6-hef-apply');
++    if (option) {
++      option.disabled = !hefSupported;
++      option.title = hefSupported ? '' : t('inputs.hef_unsupported');
++    }
++    if (enable) enable.disabled = !enabled;
++    document.querySelectorAll('#gpio6-hef-mask [data-hef-bit]').forEach(box => { box.disabled = !enabled; });
++    if (reloadButton) reloadButton.disabled = !hefSupported;
++    if (applyButton) applyButton.disabled = !enabled;
++  };
++  window._inputsDisconnected = () => {
++    hefSupported = false;
++    setHefControls('0');
++  };
++  setHefControls('0');
++
+   const reload = async () => {
+     if (!writer) return;
++    const hefReply = await sendOffb('t300.status?', false);
++    const hefValueMatch = hefReply ? hefReply.match(/^\[t300\.status\?\|([^\]]*)\]$/) : null;
++    hefSupported = !!hefValueMatch && hefValueMatch[1] !== 'ERR' && hefValueMatch[1] !== 'NOT_FOUND';
++
+     // Lê estado atual do motor_thermistor pra detectar se algum GPIO está
+     // configurado como NTC (override visual do mode firmware pra mode=3).
+     // Tolera múltiplos formatos de bool ODrive ("True"/"true"/"1") + trim
+@@ -5932,6 +6010,7 @@ function wireInputsTab() {
+       //   motor_thermistor flagged -> UI 3 (Thermistor, overrides above)
+       let effectiveMode = mv;
+       if (mv === '3') effectiveMode = '4';   // firmware ZEROWHEEL -> UI 4
++      if (mv === '4' && i === 6 && hefSupported) effectiveMode = '5'; // firmware HEF -> UI 5
+       if (thermistorGpio === i && INPUTS_GPIO_CAPS[i] && INPUTS_GPIO_CAPS[i].adc) {
+         effectiveMode = '3';                  // thermistor override (UI-only)
+       }
+@@ -5951,6 +6030,31 @@ function wireInputsTab() {
+       if (ivv !== null) card.querySelector('[data-field="invert"]').checked = ivv === '1';
+       if (amv !== null) card.querySelector('[data-field="amin"]').value = amv;
+       if (axv !== null) card.querySelector('[data-field="amax"]').value = axv;
++
++      if (i === 6) {
++        const statusEl = document.getElementById('gpio6-hef-status');
++        const enable = document.getElementById('gpio6-hef-enable');
++        const maskReply = await sendOffb('t300.mask?', false);
++        const enableReply = await sendOffb('t300.enable?', false);
++        const maskMatch = maskReply ? maskReply.match(/^\[t300\.mask\?\|(?:0x)?([0-9a-f]{1,6})\]$/i) : null;
++        const enableMatch = enableReply ? enableReply.match(/^\[t300\.enable\?\|([01])\]$/) : null;
++        if (maskMatch) {
++          const mask = parseInt(maskMatch[1], 16) >>> 0;
++          document.querySelectorAll('#gpio6-hef-mask [data-hef-bit]').forEach(box => {
++            box.checked = (mask & (1 << Number(box.dataset.hefBit))) !== 0;
++          });
++        }
++        if (enable && enableMatch) enable.checked = enableMatch[1] === '1';
++        if (!hefSupported) {
++          if (statusEl) statusEl.textContent = t('inputs.hef_unsupported');
++        } else if (statusEl) {
++          const stateMatch = hefValueMatch[1].match(/state=([0-9a-f]{1,6})/i);
++          statusEl.textContent = stateMatch
++            ? 'mode=' + (mv || '?') + ' en=' + (enableMatch ? enableMatch[1] : '?') + ' state=0x' + stateMatch[1].toUpperCase()
++            : t('inputs.hef_status');
++        }
++        setHefControls(effectiveMode);
++      }
+     }
+   };
+ 
+@@ -6022,12 +6126,20 @@ function wireInputsTab() {
+       //   UI 0/1/2 = firmware 0/1/2 (Off, Button, Axis) — direto
+       //   UI 3 (Thermistor) = firmware 0 (DISABLED) + motor_thermistor.enabled=True
+       //   UI 4 (Zero Wheel) = firmware 3 (GPIO_INPUT_ZEROWHEEL)
++      //   UI 5 (3xHEF4021BT) = firmware 4 (GPIO_INPUT_HEF4021)
+       const uiToFw = (uiMode) => {
+         if (uiMode === '3') return '0';   // thermistor UI → firmware disabled
+         if (uiMode === '4') return '3';   // zero wheel UI 4 → firmware 3
++        if (uiMode === '5') return '4';   // HEF mode
+         return uiMode;                    // 0/1/2 direto
+       };
+ 
++      if (i === 6 && newMode === '5' && !hefSupported) {
++        modeSel.value = oldMode;
++        refreshVisibility(card, oldMode);
++        return;
++      }
++
+       // Transição PARA Thermistor (UI=3):
+       if (newMode === '3') {
+         await sendSet(i, 'mode', '0');   // firmware GPIO = disabled
+@@ -6048,13 +6160,54 @@ function wireInputsTab() {
+         await setThermistor(i, false);
+       }
+       await sendSet(i, 'mode', uiToFw(newMode));
++      if (i === 6) await reload();
+     });
+     idxBtn.addEventListener('change', () => sendSet(i, 'idx', idxBtn.value));
+     idxAxis.addEventListener('change', () => sendSet(i, 'idx', idxAxis.value));
+-    invertCk.addEventListener('change', () => sendSet(i, 'invert', invertCk.checked ? '1' : '0'));
++    invertCk.addEventListener('change', async () => {
++      await sendSet(i, 'invert', invertCk.checked ? '1' : '0');
++      if (i === 6) await reload();
++    });
+     aminIn.addEventListener('change', () => sendSet(i, 'amin', aminIn.value));
+     amaxIn.addEventListener('change', () => sendSet(i, 'amax', amaxIn.value));
+ 
++    if (i === 6) {
++      const hefStatus = document.getElementById('gpio6-hef-status');
++      const hefReload = document.getElementById('gpio6-hef-reload');
++      const hefApply = document.getElementById('gpio6-hef-apply');
++      if (hefReload) hefReload.addEventListener('click', () => reload());
++      if (hefApply) hefApply.addEventListener('click', async () => {
++        if (!writer) { toast(t('toast.connect_first'), 'err'); return; }
++        const modeReply = await sendOffb('gpio.6.mode?', false);
++        const modeMatch = modeReply ? modeReply.match(/\|(-?\d+)\]/) : null;
++        if (!hefSupported || !modeMatch || modeMatch[1] !== '4') {
++          if (hefStatus) hefStatus.textContent = t('inputs.hef_apply_error');
++          await reload();
++          return;
++        }
++
++        let mask = 0;
++        document.querySelectorAll('#gpio6-hef-mask [data-hef-bit]').forEach(box => {
++          if (box.checked) mask |= (1 << Number(box.dataset.hefBit));
++        });
++        const enable = document.getElementById('gpio6-hef-enable');
++        const maskWrite = await sendOffb('t300.mask=0x' + (mask >>> 0).toString(16).padStart(6, '0'), true);
++        const enableWrite = maskWrite && !/\|(ERR|NOT_FOUND)\]/.test(maskWrite)
++          ? await sendOffb('t300.enable=' + (enable && enable.checked ? '1' : '0'), true)
++          : null;
++        const maskRead = await sendOffb('t300.mask?', false);
++        const enableRead = await sendOffb('t300.enable?', false);
++        const readMask = maskRead ? maskRead.match(/^\[t300\.mask\?\|(?:0x)?([0-9a-f]{1,6})\]$/i) : null;
++        const readEnable = enableRead ? enableRead.match(/^\[t300\.enable\?\|([01])\]$/) : null;
++        const verified = !!maskWrite && !/\|(ERR|NOT_FOUND)\]/.test(maskWrite)
++          && !!enableWrite && !/\|(ERR|NOT_FOUND)\]/.test(enableWrite)
++          && !!readMask && (parseInt(readMask[1], 16) >>> 0) === (mask >>> 0)
++          && !!readEnable && readEnable[1] === (enable && enable.checked ? '1' : '0');
++        if (hefStatus) hefStatus.textContent = t(verified ? 'inputs.hef_apply_ok' : 'inputs.hef_apply_error');
++        if (!verified) await reload();
++      });
++    }
++
+     // Botão "Ir pra aba Motor" (aparece só quando mode=Thermistor)
+     const goMotorBtn = card.querySelector('[data-field="go-motor"]');
+     if (goMotorBtn) {
+@@ -6124,6 +6277,18 @@ function wireInputsTab() {
+         if (valBtnEl) valBtnEl.textContent = '—';
+         continue;
+       }
++      if (i === 6 && mode === '5') {
++        const r = await sendOffb('t300.status?', false);
++        const stateMatch = r ? r.match(/state=([0-9a-f]{1,6})/i) : null;
++        if (stateMatch) {
++          const state = parseInt(stateMatch[1], 16) >>> 0;
++          for (let bit = 0; bit < 24; bit++) {
++            const led = document.getElementById('gpio6-hef-live-' + bit);
++            if (led) led.style.color = (state & (1 << bit)) ? 'var(--accent)' : 'var(--muted)';
++          }
++        }
++        continue;
++      }
+       const r = await sendOffb('gpio.' + i + '.cur?', false);
+       const x = r ? r.match(/\|(\d+)\]/) : null;
+       if (!x) continue;
+@@ -6183,6 +6348,7 @@ function wireInputsTab() {
+   // a aba Inputs ganha/perde foco (UX: usuário não precisa ligar manualmente).
+   window._inputsStartPoll = inputsStartPoll;
+   window._inputsStopPoll  = inputsStopPoll;
++  window._inputsReload = reload;
+   // No-op: botão Start/Stop foi removido — polling é auto-iniciado/parado pelo
+   // foco da aba (window._inputsStartPoll/StopPoll via selectTab). Mantida a
+   // função pra não quebrar chamadas residuais.
+@@ -14967,7 +15133,9 @@ async function connect() {
+     // Pequena pausa pra serial estabilizar antes de mandar flood de comandos.
+     setTimeout(() => {
+       logLine('--- auto-readAll após conexão ---');
+-      readAll().catch(e => logLine('readAll auto erro: ' + e.message, 'err'));
++      readAll().catch(e => logLine('readAll auto erro: ' + e.message, 'err')).then(() => {
++        if (typeof window._inputsReload === 'function') return window._inputsReload();
++      }).catch(e => logLine('inputs reload auto erro: ' + e.message, 'err'));
+     }, 200);
+   } catch (e) {
+     setStatus(t('status.error') + ': ' + e.message, 'error');
+@@ -14985,6 +15153,7 @@ async function disconnect() {
+   } catch (e) {}
+   setStatus(t('status.disconnected'));
+   toggleControls(false);
++  if (typeof window._inputsDisconnected === 'function') window._inputsDisconnected();
+   const pollChk = document.getElementById('poll-enable');
+   if (pollChk) pollChk.checked = false;
+   const ffbChk = document.getElementById('ffb-poll-enable');
+@@ -19953,6 +20122,9 @@ async function tryAutoReconnect(maxAttempts = 8, delayMs = 1000) {
+           toggleControls(true);
+           logLine('--- auto-reconnect OK (tentativa ' + attempt + ') ---', 'rx');
+           readLoop();
++           setTimeout(() => {
++             if (typeof window._inputsReload === 'function') window._inputsReload().catch(() => {});
++           }, 200);
+           return true;
+         } catch (openErr) {
+           // Porta listada mas não pôde abrir (ainda enumerando ou em uso) — tenta de novo.
+diff --git a/Odrive-Wheel/tools/simhub-plugin/Core/OdriveProtocol.cs b/Odrive-Wheel/tools/simhub-plugin/Core/OdriveProtocol.cs
+index 23a6311..afb17b9 100644
+--- a/Odrive-Wheel/tools/simhub-plugin/Core/OdriveProtocol.cs
++++ b/Odrive-Wheel/tools/simhub-plugin/Core/OdriveProtocol.cs
+@@ -49,6 +49,11 @@ namespace OdriveWheel.SimHubPlugin
+             "sys.vbusdiv",
+             "axis.maxtorque",
+             "fx.master",
++            "gpio.mode",
++            "t300.status",
++            "t300.enable",
++            "t300.mask",
++            "t300.invert",
+         };
+ 
+         /// <summary>A read known to change nothing: an ODrive "r" of one valid path, which only reads a property
+diff --git a/Odrive-Wheel/tools/simhub-plugin/Ui/OdriveConfigWindow.Hef4021.cs b/Odrive-Wheel/tools/simhub-plugin/Ui/OdriveConfigWindow.Hef4021.cs
+new file mode 100644
+index 0000000..e88301d
+--- /dev/null
++++ b/Odrive-Wheel/tools/simhub-plugin/Ui/OdriveConfigWindow.Hef4021.cs
+@@ -0,0 +1,278 @@
++using System;
++using System.Globalization;
++using System.Windows;
++using System.Windows.Controls;
++using System.Windows.Controls.Primitives;
++
++namespace OdriveWheel.SimHubPlugin
++{
++    public partial class OdriveConfigWindow
++    {
++        private readonly CheckBox[] _hefButtons = new CheckBox[24];
++        private TabItem _hefTab;
++        private CheckBox _hefEnable;
++        private CheckBox _hefInvert;
++        private Button _hefReload;
++        private Button _hefApply;
++        private Button _hefApplySave;
++        private TextBlock _hefStatus;
++        private bool _hefSupported;
++        private bool _hefGpioMode;
++        private bool _hefBusy;
++        private bool _hefConnected;
++        private int _hefConnectGeneration = -1;
++
++        internal bool T300Supported => _hefSupported;
++        internal bool T300GpioMode => _hefGpioMode;
++        internal CheckBox T300EnableControl => _hefEnable;
++        internal CheckBox T300InvertControl => _hefInvert;
++        internal CheckBox T300ButtonControl(int bit) => _hefButtons[bit];
++        internal Button T300ApplyControl => _hefApply;
++        internal TextBlock T300StatusControl => _hefStatus;
++
++        private void BuildT300SettingsTab(int insertAt)
++        {
++            var stack = new StackPanel { Margin = new Thickness(16, 8, 16, 16) };
++            stack.Children.Add(new TextBlock { Text = "3xHEF4021BT buttons", Style = (Style)FindResource("H2") });
++            stack.Children.Add(new TextBlock
++            {
++                Text = "Configure GPIO 6 as 3xHEF4021BT in the web configurator first. Apply changes to RAM, then use Apply & Save to store them in the board EEPROM. "
++                     + "EEPROM save is refused while the motor is active. The HEF4021 serial output is not tri-state: use a tri-state buffer on DATA, enabled only while PL is low, and keep PL high at idle before sharing AS5047P MISO.",
++                Style = (Style)FindResource("Muted"),
++                Margin = new Thickness(0, 0, 0, 8),
++            });
++
++            _hefEnable = new CheckBox { Content = "Enable register polling", Margin = new Thickness(0, 2, 0, 6) };
++            _hefInvert = new CheckBox { Content = "Invert active level", Margin = new Thickness(0, 2, 0, 8) };
++            stack.Children.Add(_hefEnable);
++            stack.Children.Add(_hefInvert);
++
++            var grid = new UniformGrid { Columns = 4, Margin = new Thickness(0, 2, 0, 8) };
++            for (int bit = 0; bit < _hefButtons.Length; bit++)
++            {
++                var button = new CheckBox
++                {
++                    Content = "Button " + (bit + 1).ToString(CultureInfo.InvariantCulture) + " (bit " + bit.ToString(CultureInfo.InvariantCulture) + ")",
++                    Margin = new Thickness(4, 3, 8, 3),
++                };
++                _hefButtons[bit] = button;
++                grid.Children.Add(button);
++            }
++            stack.Children.Add(grid);
++
++            var actions = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 2, 0, 6) };
++            _hefReload = new Button { Content = "Reload", Style = (Style)FindResource("SecondaryButton") };
++            _hefApply = new Button { Content = "Apply to RAM", Style = (Style)FindResource("SecondaryButton") };
++            _hefApplySave = new Button { Content = "Apply & Save", Style = (Style)FindResource("SecondaryButton") };
++            _hefReload.Click += async (s, e) => await ReloadT300SettingsAsync();
++            _hefApply.Click += async (s, e) => await ApplyT300SettingsAsync(false);
++            _hefApplySave.Click += async (s, e) => await ApplyT300SettingsAsync(true);
++            actions.Children.Add(_hefReload);
++            actions.Children.Add(_hefApply);
++            actions.Children.Add(_hefApplySave);
++            stack.Children.Add(actions);
++
++            _hefStatus = new TextBlock { Text = "Not read yet.", Style = (Style)FindResource("Muted"), TextWrapping = TextWrapping.Wrap };
++            stack.Children.Add(_hefStatus);
++
++            _hefTab = new TabItem
++            {
++                Header = "3xHEF4021BT",
++                Content = new ScrollViewer { VerticalScrollBarVisibility = ScrollBarVisibility.Auto, Content = stack },
++            };
++            MainTabs.Items.Insert(insertAt, _hefTab);
++            MainTabs.SelectionChanged += async (s, e) =>
++            {
++                if (ReferenceEquals(MainTabs.SelectedItem, _hefTab)) await ReloadT300SettingsAsync();
++            };
++            SetT300ControlsEnabled();
++        }
++
++        private void UpdateT300Connection(SerialStatus status)
++        {
++            if (status.ConnectGeneration == _hefConnectGeneration && status.IsConnected == _hefConnected) return;
++            _hefConnectGeneration = status.ConnectGeneration;
++            _hefConnected = status.IsConnected;
++            if (!_hefConnected)
++            {
++                _hefSupported = false;
++                _hefGpioMode = false;
++                SetT300ControlsEnabled();
++                if (_hefStatus != null) _hefStatus.Text = "Disconnected.";
++                return;
++            }
++            _ = ReloadT300SettingsAsync();
++        }
++
++        private void SetT300ControlsEnabled()
++        {
++            bool editable = _hefSupported && _hefGpioMode && !_hefBusy && _hefConnected;
++            if (_hefEnable != null) _hefEnable.IsEnabled = editable;
++            if (_hefInvert != null) _hefInvert.IsEnabled = editable;
++            foreach (var button in _hefButtons) if (button != null) button.IsEnabled = editable;
++            if (_hefReload != null) _hefReload.IsEnabled = !_hefBusy && _hefConnected;
++            if (_hefApply != null) _hefApply.IsEnabled = editable;
++            if (_hefApplySave != null) _hefApplySave.IsEnabled = editable;
++        }
++
++        private async System.Threading.Tasks.Task ReloadT300SettingsAsync()
++        {
++            if (_hefBusy || _closed || !_serial.GetStatus().IsConnected) return;
++            _hefBusy = true;
++            SetT300ControlsEnabled();
++            try
++            {
++                var status = await _parameters.ReadAsync("t300.status", FieldProtocol.Openffb,
++                    CommandPriority.Interactive, _closing.Token);
++                _hefSupported = status.IsOk;
++                if (!_hefSupported)
++                {
++                    _hefGpioMode = false;
++                    _hefStatus.Text = "Firmware does not support HEF4021BT.";
++                    return;
++                }
++
++                var mode = await _parameters.ReadAsync("gpio.6.mode", FieldProtocol.Openffb,
++                    CommandPriority.Interactive, _closing.Token);
++                if (!mode.IsOk || !int.TryParse(mode.Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int modeValue))
++                {
++                    _hefGpioMode = false;
++                    _hefStatus.Text = "Could not read GPIO 6 mode.";
++                    return;
++                }
++                _hefGpioMode = modeValue == 4;
++
++                var enabled = await _parameters.ReadAsync("t300.enable", FieldProtocol.Openffb,
++                    CommandPriority.Interactive, _closing.Token);
++                var mask = await _parameters.ReadAsync("t300.mask", FieldProtocol.Openffb,
++                    CommandPriority.Interactive, _closing.Token);
++                var invert = await _parameters.ReadAsync("t300.invert", FieldProtocol.Openffb,
++                    CommandPriority.Interactive, _closing.Token);
++                if (!enabled.IsOk || !mask.IsOk || !invert.IsOk
++                    || !uint.TryParse(enabled.Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out uint enabledValue)
++                    || !TryParseT300Mask(mask.Value, out uint maskValue)
++                    || !int.TryParse(invert.Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int invertValue))
++                {
++                    _hefStatus.Text = "Could not read HEF4021BT settings.";
++                    return;
++                }
++
++                _hefEnable.IsChecked = enabledValue != 0;
++                _hefInvert.IsChecked = invertValue != 0;
++                for (int bit = 0; bit < _hefButtons.Length; bit++)
++                    _hefButtons[bit].IsChecked = (maskValue & (1u << bit)) != 0;
++
++                _hefStatus.Text = _hefGpioMode
++                    ? status.Value + " | settings loaded from board RAM."
++                    : status.Value + " | Set GPIO 6 to 3xHEF4021BT in the web configurator before applying."
++                    ;
++            }
++            catch (Exception ex)
++            {
++                _log("HEF4021 reload: " + ex.Message);
++                if (!_closed) _hefStatus.Text = "Read failed: " + ex.Message;
++            }
++            finally
++            {
++                _hefBusy = false;
++                if (!_closed) SetT300ControlsEnabled();
++            }
++        }
++
++        private async System.Threading.Tasks.Task ApplyT300SettingsAsync(bool save)
++        {
++            if (_hefBusy || _closed || !_hefSupported || !_serial.GetStatus().IsConnected) return;
++            _hefBusy = true;
++            bool reloadAfter = false;
++            SetT300ControlsEnabled();
++            try
++            {
++                var mode = await _parameters.ReadAsync("gpio.6.mode", FieldProtocol.Openffb,
++                    CommandPriority.Interactive, _closing.Token);
++                if (!mode.IsOk || mode.Value != "4")
++                {
++                    _hefStatus.Text = "GPIO 6 is not in 3xHEF4021BT mode. No settings were written.";
++                    reloadAfter = true;
++                    return;
++                }
++
++                uint mask = 0;
++                for (int bit = 0; bit < _hefButtons.Length; bit++)
++                    if (_hefButtons[bit].IsChecked == true) mask |= 1u << bit;
++
++                var maskWrite = await _parameters.WriteAsync("t300.mask", "0x" + mask.ToString("X6", CultureInfo.InvariantCulture),
++                    FieldProtocol.Openffb, CommandPriority.Interactive, _closing.Token);
++                var invertWrite = maskWrite.IsOk
++                    ? await _parameters.WriteAsync("t300.invert", _hefInvert.IsChecked == true ? "1" : "0",
++                        FieldProtocol.Openffb, CommandPriority.Interactive, _closing.Token)
++                    : maskWrite;
++                var enableWrite = invertWrite.IsOk
++                    ? await _parameters.WriteAsync("t300.enable", _hefEnable.IsChecked == true ? "1" : "0",
++                        FieldProtocol.Openffb, CommandPriority.Interactive, _closing.Token)
++                    : invertWrite;
++                if (!maskWrite.IsOk || !invertWrite.IsOk || !enableWrite.IsOk)
++                {
++                    _hefStatus.Text = "Firmware rejected the settings; reading the board state again.";
++                    reloadAfter = true;
++                    return;
++                }
++
++                var maskRead = await _parameters.ReadAsync("t300.mask", FieldProtocol.Openffb,
++                    CommandPriority.Interactive, _closing.Token);
++                var invertRead = await _parameters.ReadAsync("t300.invert", FieldProtocol.Openffb,
++                    CommandPriority.Interactive, _closing.Token);
++                var enableRead = await _parameters.ReadAsync("t300.enable", FieldProtocol.Openffb,
++                    CommandPriority.Interactive, _closing.Token);
++                bool verified = maskRead.IsOk && invertRead.IsOk && enableRead.IsOk
++                    && TryParseT300Mask(maskRead.Value, out uint readMask) && readMask == mask
++                    && int.TryParse(invertRead.Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int readInvert)
++                    && (readInvert != 0) == (_hefInvert.IsChecked == true)
++                    && int.TryParse(enableRead.Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int readEnabled)
++                    && (readEnabled != 0) == (_hefEnable.IsChecked == true);
++                if (!verified)
++                {
++                    _hefStatus.Text = "Read-back did not match; the board state was not verified.";
++                    reloadAfter = true;
++                    return;
++                }
++
++                if (save)
++                {
++                    var saved = await _parameters.ExecOffbAsync("sys.save", CommandPriority.Interactive, _closing.Token);
++                    _hefStatus.Text = saved.IsOk && saved.Value == "OK"
++                        ? "Settings applied and saved to the board EEPROM."
++                        : "Settings applied to RAM, but EEPROM save failed: " + (saved.Detail ?? saved.Value ?? saved.Status.ToString());
++                }
++                else
++                {
++                    _hefStatus.Text = "Settings applied and verified in RAM. Use Apply & Save to persist them.";
++                }
++            }
++            catch (Exception ex)
++            {
++                _log("HEF4021 apply: " + ex.Message);
++                reloadAfter = true;
++                if (!_closed) _hefStatus.Text = "Apply failed: " + ex.Message;
++            }
++            finally
++            {
++                _hefBusy = false;
++                if (!_closed)
++                {
++                    SetT300ControlsEnabled();
++                    if (reloadAfter) await ReloadT300SettingsAsync();
++                }
++            }
++        }
++
++        private static bool TryParseT300Mask(string text, out uint mask)
++        {
++            mask = 0;
++            if (text == null) return false;
++            text = text.Trim();
++            if (text.StartsWith("0x", StringComparison.OrdinalIgnoreCase)) text = text.Substring(2);
++            return uint.TryParse(text, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out mask)
++                && mask <= 0x00FFFFFFu;
++        }
++    }
++}
+diff --git a/Odrive-Wheel/tools/simhub-plugin/Ui/OdriveConfigWindow.ParameterTabs.cs b/Odrive-Wheel/tools/simhub-plugin/Ui/OdriveConfigWindow.ParameterTabs.cs
+index 898a47d..262262a 100644
+--- a/Odrive-Wheel/tools/simhub-plugin/Ui/OdriveConfigWindow.ParameterTabs.cs
++++ b/Odrive-Wheel/tools/simhub-plugin/Ui/OdriveConfigWindow.ParameterTabs.cs
+@@ -144,6 +144,7 @@ namespace OdriveWheel.SimHubPlugin
+                     Content = new ScrollViewer { VerticalScrollBarVisibility = ScrollBarVisibility.Auto, Content = stack },
+                 });
+             }
++            BuildT300SettingsTab(insertAt);
+         }
+ 
+         private void BuildParameterList(StackPanel stack, string tab, string commonPrefix, List<ParameterDefinition> parameters)
+diff --git a/Odrive-Wheel/tools/simhub-plugin/Ui/OdriveConfigWindow.xaml.cs b/Odrive-Wheel/tools/simhub-plugin/Ui/OdriveConfigWindow.xaml.cs
+index 027ee1d..aa492b0 100644
+--- a/Odrive-Wheel/tools/simhub-plugin/Ui/OdriveConfigWindow.xaml.cs
++++ b/Odrive-Wheel/tools/simhub-plugin/Ui/OdriveConfigWindow.xaml.cs
+@@ -136,6 +136,7 @@ namespace OdriveWheel.SimHubPlugin
+ 
+             UpdateCapabilityStatus(status);
+             UpdateParameterRows(status);
++            UpdateT300Connection(status);
+             DropReviewIfOutdated(status);
+             UpdateSnapshotAge(status);
+         }
+diff --git a/tests/plugin/EditorWindowTests.cs b/tests/plugin/EditorWindowTests.cs
+index 229ba89..90f61ad 100644
+--- a/tests/plugin/EditorWindowTests.cs
++++ b/tests/plugin/EditorWindowTests.cs
+@@ -31,7 +31,53 @@ namespace OdriveWheel.SimHubPlugin.Tests
+             using (var rig = new WindowTests.WindowRig())
+             {
+                 var headers = rig.On(w => w.MainTabs.Items.Cast<System.Windows.Controls.TabItem>().Select(t => (string)t.Header).ToArray());
+-                Check.Lines(new[] { "Status", "PSU / Brake", "Axis", "Motor", "Encoder", "Controller", "Snapshot", "Extensions" }, headers, "tabs");
++                Check.Lines(new[] { "Status", "PSU / Brake", "Axis", "Motor", "Encoder", "Controller", "3xHEF4021BT", "Snapshot", "Extensions" }, headers, "tabs");
++            }
++        }
++
++        public static void Test_hef_tab_loads_masks_and_refuses_apply_outside_gpio6_mode()
++        {
++            using (var rig = new WindowTests.WindowRig(board =>
++            {
++                board.SetValue("gpio.6.mode", "4");
++                board.SetValue("t300.status", "mode=4 en=0 inv=1 mask=000005 raw=FFFFFF state=000000 ok=0 err=0");
++                board.SetValue("t300.enable", "0");
++                board.SetValue("t300.mask", "0x000005");
++                board.SetValue("t300.invert", "1");
++            }, null))
++            {
++                Check.True(Wait.Until(() => rig.On(w => w.T300Supported && w.T300GpioMode)), "HEF support and GPIO 6 mode are read on connect");
++                Check.True(rig.On(w => w.T300ApplyControl.IsEnabled), "settings can be applied in HEF mode");
++                Check.True(rig.On(w => w.T300ButtonControl(0).IsChecked == true), "mask bit 0 is checked");
++                Check.True(rig.On(w => w.T300ButtonControl(1).IsChecked == false), "mask bit 1 is clear");
++                Check.True(rig.On(w => w.T300ButtonControl(2).IsChecked == true), "mask bit 2 is checked");
++                Check.True(rig.On(w => w.T300InvertControl.IsChecked == true), "GPIO 6 polarity is loaded");
++
++                rig.Host.Invoke(w =>
++                {
++                    w.T300ButtonControl(1).IsChecked = true;
++                    w.T300EnableControl.IsChecked = true;
++                    WindowTests.Click(w.T300ApplyControl);
++                });
++                Check.True(Wait.Until(() => rig.On(w => w.T300StatusControl.Text.Contains("applied and verified"))), "apply completes and verifies read-back");
++                Check.Equal("0x000007", rig.Rig.Board.Value("t300.mask"), "mask in board RAM");
++                Check.Equal("1", rig.Rig.Board.Value("t300.enable"), "polling enabled in board RAM");
++
++                rig.Rig.Board.SetValue("gpio.6.mode", "1");
++                rig.Host.Invoke(w => WindowTests.Click(w.T300ApplyControl));
++                Check.True(Wait.Until(() => !rig.On(w => w.T300GpioMode)), "a live mode change is detected by the apply guard");
++                Check.Equal(1, rig.Rig.Board.CountLine("t300.mask=0x000007"), "the second apply sends no mask write");
++                Check.Equal(1, rig.Rig.Board.CountLine("t300.enable=1"), "the second apply sends no enable write");
++            }
++        }
++
++        public static void Test_hef_tab_disables_controls_when_firmware_has_no_support()
++        {
++            using (var rig = new WindowTests.WindowRig())
++            {
++                Check.True(Wait.Until(() => rig.On(w => !w.T300Supported
++                    && w.T300StatusControl.Text.Contains("does not support"))), "unsupported firmware is identified on connect");
++                Check.True(!rig.On(w => w.T300ApplyControl.IsEnabled), "unsupported firmware cannot apply HEF settings");
+             }
+         }
+ 

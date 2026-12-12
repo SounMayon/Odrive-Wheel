@@ -143,6 +143,56 @@ bool Stm32SpiArbiter::transfer(SPI_InitTypeDef config, Stm32Gpio ncs_gpio, const
     return st == HAL_OK;
 }
 
+bool Stm32SpiArbiter::transfer_latch_high(SPI_InitTypeDef config,
+                                           Stm32Gpio latch_gpio,
+                                           uint8_t* rx_buf,
+                                           size_t length,
+                                           uint32_t latch_high_us,
+                                           uint32_t timeout_ms) {
+    if (!hspi_ || !latch_gpio || !rx_buf || length == 0 || length > 0xFFFFU) {
+        return false;
+    }
+    if (__atomic_exchange_n(&in_transfer_, true, __ATOMIC_ACQUIRE)) {
+        return false;
+    }
+
+    bool queued_transfer = false;
+    CRITICAL_SECTION() {
+        queued_transfer = (task_list_ != nullptr);
+    }
+    if (queued_transfer || HAL_SPI_GetState(hspi_) != HAL_SPI_STATE_READY) {
+        latch_gpio.write(true);
+        __atomic_store_n(&in_transfer_, false, __ATOMIC_RELEASE);
+        return false;
+    }
+
+    // Keep the board's GPIO, DMA and IRQ setup intact. Only update the SPI
+    // protocol registers, as the regular polled transfer() does.
+    if (!equals(config, hspi_->Init)) {
+        __HAL_SPI_DISABLE(hspi_);
+        hspi_->Init = config;
+        WRITE_REG(hspi_->Instance->CR1,
+                  (config.Mode | config.Direction | config.DataSize |
+                   config.CLKPolarity | config.CLKPhase | (config.NSS & SPI_CR1_SSM) |
+                   config.BaudRatePrescaler | config.FirstBit | config.CRCCalculation));
+        WRITE_REG(hspi_->Instance->CR2,
+                  (((config.NSS >> 16U) & SPI_CR2_SSOE) | config.TIMode));
+        __HAL_SPI_ENABLE(hspi_);
+    }
+
+    latch_gpio.write(true);
+    if (latch_high_us != 0) delay_us(latch_high_us);
+    latch_gpio.write(false);
+    delay_us(3);
+
+    const HAL_StatusTypeDef status = HAL_SPI_Receive(
+        hspi_, rx_buf, (uint16_t)length, timeout_ms);
+
+    latch_gpio.write(true);
+    __atomic_store_n(&in_transfer_, false, __ATOMIC_RELEASE);
+    return status == HAL_OK;
+}
+
 void Stm32SpiArbiter::on_complete() {
     if (!task_list_) {
         return; // this should not happen

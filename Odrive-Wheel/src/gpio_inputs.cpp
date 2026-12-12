@@ -5,6 +5,7 @@
 #include "gpio_inputs.h"
 #include "eeprom_addresses.h"
 #include "flash_helpers.h"
+#include "t300_buttons.h"
 #include "stm32f4xx_hal.h"
 
 // Não dá pra incluir low_level.h direto: ele declara funções com Stm32Gpio
@@ -82,11 +83,19 @@ static const uint16_t s_addr_amin[GPIO_INPUTS_COUNT] = { ADR_GPIO1_AMIN, ADR_GPI
 static const uint16_t s_addr_amax[GPIO_INPUTS_COUNT] = { ADR_GPIO1_AMAX, ADR_GPIO2_AMAX, ADR_GPIO3_AMAX, ADR_GPIO4_AMAX, ADR_GPIO6_AMAX };
 
 // Empacota mode/idx/invert em uint16
-static inline uint16_t pack_cfg(uint8_t mode, uint8_t idx, uint8_t invert) {
-    return (uint16_t)((mode & 0x03) | ((idx & 0x3F) << 2) | ((invert & 1) << 8));
+static inline uint16_t pack_cfg(uint8_t mode, uint8_t idx, uint8_t invert, bool gpio6) {
+    uint16_t packed = (uint16_t)((mode & 0x03) | ((idx & 0x3F) << 2) | ((invert & 1) << 8));
+    if (gpio6) {
+        if (mode == GPIO_INPUT_HEF4021) packed |= GPIO6_CFG_HEF4021_MODE;
+        if (mode == GPIO_INPUT_HEF4021 && t300_buttons_is_enabled())
+            packed |= GPIO6_CFG_HEF4021_ENABLED;
+        packed |= GPIO6_CFG_HEF4021_MASK_VALID;
+    }
+    return packed;
 }
-static inline void unpack_cfg(uint16_t p, uint8_t *mode, uint8_t *idx, uint8_t *invert) {
-    *mode   = (uint8_t)(p & 0x03);
+static inline void unpack_cfg(uint16_t p, uint8_t *mode, uint8_t *idx, uint8_t *invert, bool gpio6) {
+    *mode   = (gpio6 && (p & GPIO6_CFG_HEF4021_MODE))
+            ? GPIO_INPUT_HEF4021 : (uint8_t)(p & 0x03);
     *idx    = (uint8_t)((p >> 2) & 0x3F);
     *invert = (uint8_t)((p >> 8) & 1);
 }
@@ -112,6 +121,15 @@ static void apply_pin_mode(int idx0) {
             init.Mode = GPIO_MODE_ANALOG;
             init.Pull = GPIO_NOPULL;
             HAL_GPIO_Init(p->port, &init);
+            break;
+        case GPIO_INPUT_HEF4021:
+            // PL fica alto em repouso: carrega as entradas paralelas e mantém
+            // desabilitado um buffer de MISO controlado por PL.
+            HAL_GPIO_WritePin(p->port, p->pin, GPIO_PIN_SET);
+            init.Mode = GPIO_MODE_OUTPUT_PP;
+            init.Pull = GPIO_NOPULL;
+            HAL_GPIO_Init(p->port, &init);
+            HAL_GPIO_WritePin(p->port, p->pin, GPIO_PIN_SET);
             break;
         case GPIO_INPUT_DISABLED:
         default:
@@ -142,9 +160,9 @@ extern "C" void gpio_inputs_init(void) {
     for (int i = 0; i < GPIO_INPUTS_COUNT; i++) {
         if (Flash_Read(s_addr_cfg[i], &v, false) && v != 0xFFFF) {
             uint8_t m, idx, inv;
-            unpack_cfg(v, &m, &idx, &inv);
-            // Sanity: mode válido (0..3 = DISABLED, BUTTON, AXIS, ZEROWHEEL)
-            if (m <= GPIO_INPUT_ZEROWHEEL) {
+            unpack_cfg(v, &m, &idx, &inv, i == 4);
+            // Mode 4 é exclusivo do GPIO 6; os modos antigos continuam intactos.
+            if (m <= GPIO_INPUT_ZEROWHEEL || (i == 4 && m == GPIO_INPUT_HEF4021)) {
                 s_cfg[i].mode = m;
                 s_cfg[i].idx = idx;
                 s_cfg[i].invert = inv;
@@ -158,6 +176,8 @@ extern "C" void gpio_inputs_init(void) {
         }
     }
 
+    t300_buttons_init();
+
     // Configura todos os pinos baseado no cfg final
     for (int i = 0; i < GPIO_INPUTS_COUNT; i++) {
         apply_pin_mode(i);
@@ -169,13 +189,17 @@ extern "C" int gpio_inputs_save(int *writes_out, int *errors_out) {
     int writes = 0, errors = 0;
     for (int i = 0; i < GPIO_INPUTS_COUNT; i++) {
         if (!Flash_Write(s_addr_cfg[i],
-                          pack_cfg(s_cfg[i].mode, s_cfg[i].idx, s_cfg[i].invert))) errors++;
+                          pack_cfg(s_cfg[i].mode, s_cfg[i].idx, s_cfg[i].invert, i == 4))) errors++;
         writes++;
         if (!Flash_Write(s_addr_amin[i], s_cfg[i].amin)) errors++;
         writes++;
         if (!Flash_Write(s_addr_amax[i], s_cfg[i].amax)) errors++;
         writes++;
     }
+    int t300_writes = 0, t300_errors = 0;
+    t300_buttons_save(&t300_writes, &t300_errors);
+    writes += t300_writes;
+    errors += t300_errors;
     if (writes_out) *writes_out = writes;
     if (errors_out) *errors_out = errors;
     return errors == 0 ? 1 : 0;
@@ -275,6 +299,7 @@ extern "C" void gpio_inputs_update_report(uint64_t *buttons,
         }
         // GPIO_INPUT_DISABLED: nothing
     }
+    t300_buttons_merge_hid(buttons);
 }
 
 // -------------------- Setters/getters pra ASCII --------------------
@@ -290,13 +315,29 @@ extern "C" uint8_t gpio_inputs_get_mode(uint8_t inst) {
 }
 extern "C" int gpio_inputs_set_mode(uint8_t inst, uint8_t mode) {
     int i = idx0_from_inst(inst);
-    if (i < 0 || mode > GPIO_INPUT_ZEROWHEEL) return -1;
+    if (i < 0 || mode > GPIO_INPUT_HEF4021) return -1;
+    if (mode == GPIO_INPUT_HEF4021 && i != 4) return -1;
     // Bloqueia mode=AXIS em pinos sem ADC (ex: GPIO 6 = PB2).
     // ZEROWHEEL é digital → funciona em qualquer GPIO (com ou sem ADC).
     if (mode == GPIO_INPUT_AXIS && s_pins[i].adc_channel == GPIO_NO_ADC) return -1;
+    if (i == 4 && s_cfg[i].mode == GPIO_INPUT_HEF4021 && mode != GPIO_INPUT_HEF4021) {
+        t300_buttons_set_enabled(false);
+        if (t300_buttons_is_reading()) return -1;
+    }
     if (s_cfg[i].mode != mode) {
+        const uint8_t old_mode = s_cfg[i].mode;
+        if (i == 4 && mode == GPIO_INPUT_HEF4021) t300_buttons_set_enabled(false);
         s_cfg[i].mode = mode;
-        apply_pin_mode(i);
+        if (i == 4 && old_mode == GPIO_INPUT_HEF4021 && mode == GPIO_INPUT_DISABLED) {
+            GPIO_InitTypeDef init = {};
+            init.Pin = s_pins[i].pin;
+            init.Mode = GPIO_MODE_ANALOG;
+            init.Pull = GPIO_NOPULL;
+            init.Speed = GPIO_SPEED_FREQ_LOW;
+            HAL_GPIO_Init(s_pins[i].port, &init);
+        } else {
+            apply_pin_mode(i);
+        }
     }
     return 0;
 }
