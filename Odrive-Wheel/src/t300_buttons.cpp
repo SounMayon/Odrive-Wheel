@@ -272,6 +272,24 @@ extern "C" void t300_buttons_get_snapshot(t300_buttons_snapshot_t *snapshot) {
     snapshot->contention_count = t300_buttons_get_contention_count();
 }
 
+extern "C" int t300_buttons_read_saved_mask(uint32_t *mask_out) {
+    if (!mask_out) return (int)HEF_MASK_STORE_IO_ERROR;
+
+    uint16_t config = 0xFFFFU;
+    uint16_t mask_lo = 0xFFFFU;
+    uint16_t mask_hi = 0xFFFFU;
+    const bool config_valid = Flash_Read(ADR_GPIO6_CFG, &config, false)
+                           && config != 0xFFFFU;
+    const bool legacy_valid = config_valid
+        && (config & GPIO6_CFG_HEF4021_MASK_VALID) != 0
+        && Flash_Read(ADR_T300_MASK_LO, &mask_lo, false)
+        && Flash_Read(ADR_T300_MASK_HI, &mask_hi, false)
+        && mask_hi <= 0x00FFU;
+    const uint32_t legacy_mask = (uint32_t)mask_lo | ((uint32_t)mask_hi << 16);
+    return (int)hef_mask_store_load(hef_mask_read, 0, legacy_valid,
+                                   legacy_mask, mask_out);
+}
+
 extern "C" int t300_buttons_save(int *writes_out, int *errors_out) {
     const uint32_t mask = t300_buttons_get_mask();
     unsigned write_count = 0U;
