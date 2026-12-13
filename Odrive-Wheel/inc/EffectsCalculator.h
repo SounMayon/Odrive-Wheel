@@ -117,6 +117,7 @@ public:
 	const ClassType getClassType() {return ClassType::Internal;};
 
 	void saveFlash();
+	bool saveFlashChecked(unsigned *writes_out, unsigned *errors_out);
 	void restoreFlash();
 
 	bool isActive();

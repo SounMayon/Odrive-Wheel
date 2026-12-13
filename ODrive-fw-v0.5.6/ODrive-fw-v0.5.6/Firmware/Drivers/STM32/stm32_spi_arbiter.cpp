@@ -61,24 +61,42 @@ bool Stm32SpiArbiter::start() {
 }
 
 void Stm32SpiArbiter::transfer_async(SpiTask* task) {
+    if (!task) return;
     task->next = nullptr;
-    
-    // Append new task to task list.
-    // We could try to do this lock free but we could also use our time for useful things.
-    SpiTask** ptr = &task_list_;
+    bool should_start = false;
     CRITICAL_SECTION() {
+        SpiTask** ptr = &task_list_;
         while (*ptr)
             ptr = &(*ptr)->next;
         *ptr = task;
+        if (!bus_reserved_ && !async_active_) {
+            async_active_ = true;
+            should_start = true;
+        }
     }
+    if (should_start) start_async_queue();
+}
 
-    // If the list was empty before, kick off the SPI arbiter now
-    if (ptr == &task_list_) {
-        if (!start()) {
-            if (task->on_complete) {
-                (*task->on_complete)(task->on_complete_ctx, false);
+void Stm32SpiArbiter::start_async_queue() {
+    for (;;) {
+        if (start()) return;
+
+        SpiTask* failed = nullptr;
+        bool retry = false;
+        CRITICAL_SECTION() {
+            if (async_active_ && task_list_) {
+                failed = task_list_;
+                task_list_ = task_list_->next;
+                async_active_ = false;
+                if (task_list_ && !bus_reserved_) {
+                    async_active_ = true;
+                    retry = true;
+                }
             }
         }
+        if (failed && failed->on_complete)
+            (*failed->on_complete)(failed->on_complete_ctx, false);
+        if (!retry) return;
     }
 }
 
@@ -87,20 +105,25 @@ void Stm32SpiArbiter::transfer_async(SpiTask* task) {
 // O DMA async do v0.5.6 travava: DMA ISR nao disparava no nosso HW (conflito
 // com DMA streams do USB OTG? priorities IRQ? MSP init?). Confirmado via
 // odrv.testspi! (HAL_SPI polled direto funciona, arbiter+DMA nao).
-bool Stm32SpiArbiter::transfer(SPI_InitTypeDef config, Stm32Gpio ncs_gpio, const uint8_t* tx_buf, uint8_t* rx_buf, size_t length, uint32_t timeout_ms) {
+bool Stm32SpiArbiter::transfer(SPI_InitTypeDef config, Stm32Gpio ncs_gpio, const uint8_t* tx_buf, uint8_t* rx_buf, size_t length, uint32_t timeout_ms, bool* contended) {
+    if (contended) *contended = false;
     if (!hspi_) return false;
 
-    // Re-entrancy guard. A higher-priority caller (encoder read in sampling_cb
-    // or the MT6835 encoder thread) can preempt a lower-priority transfer
-    // (DRV8301 fault check). If it does, skip rather than touch the peripheral
-    // mid-transfer — a re-init over an in-flight transfer corrupts the SPI and
-    // hangs the bus. Critical for mode-3 encoders (MT6835) whose config differs
-    // from the DRV (mode 1), forcing a re-config on every switch. A skipped
-    // encoder read is harmless (counts as a COM miss; the PLL interpolates).
-    // Atomic exchange (not test-then-set): with several *threads* sharing this
-    // path (encoder thread + axis thread) a context switch between the check
-    // and the store could let both proceed — same idiom as acquire_task().
-    if (__atomic_exchange_n(&in_transfer_, true, __ATOMIC_ACQUIRE)) return false;
+    // Reserve atomically against both another polled reader and the async DMA
+    // queue. A missed encoder sample is preferable to reconfiguring SPI while
+    // another device is clocking data.
+    bool reserved = false;
+    CRITICAL_SECTION() {
+        if (!bus_reserved_ && !async_active_ && !task_list_
+            && HAL_SPI_GetState(hspi_) == HAL_SPI_STATE_READY) {
+            bus_reserved_ = true;
+            reserved = true;
+        }
+    }
+    if (!reserved) {
+        if (contended) *contended = true;
+        return false;
+    }
 
     // Reconfiguração LEVE do SPI (só CR1/CR2), NÃO HAL_SPI_DeInit/Init.
     // O MT6835 (SPI mode 3) e o DRV8301 (mode 1) diferem só na polaridade do
@@ -139,8 +162,76 @@ bool Stm32SpiArbiter::transfer(SPI_InitTypeDef config, Stm32Gpio ncs_gpio, const
     // Release CS
     ncs_gpio.write(true);
 
-    __atomic_store_n(&in_transfer_, false, __ATOMIC_RELEASE);
+    bool start_queued = false;
+    CRITICAL_SECTION() {
+        bus_reserved_ = false;
+        if (task_list_ && !async_active_) {
+            async_active_ = true;
+            start_queued = true;
+        }
+    }
+    if (start_queued) start_async_queue();
     return st == HAL_OK;
+}
+
+bool Stm32SpiArbiter::transfer_latch_high(SPI_InitTypeDef config,
+                                           Stm32Gpio latch_gpio,
+                                           uint8_t* rx_buf,
+                                           size_t length,
+                                           uint32_t latch_high_us,
+                                           uint32_t timeout_ms,
+                                           bool* contended) {
+    if (contended) *contended = false;
+    if (!hspi_ || !latch_gpio || !rx_buf || length == 0 || length > 0xFFFFU)
+        return false;
+
+    bool reserved = false;
+    CRITICAL_SECTION() {
+        if (!bus_reserved_ && !async_active_ && !task_list_
+            && HAL_SPI_GetState(hspi_) == HAL_SPI_STATE_READY) {
+            bus_reserved_ = true;
+            reserved = true;
+        }
+    }
+    if (!reserved) {
+        if (contended) *contended = true;
+        latch_gpio.write(true);
+        return false;
+    }
+
+    // Keep GPIO, DMA and IRQ setup intact. Match EAGABRIEL's lightweight SPI
+    // register update; do not call HAL_SPI_DeInit/Init on the encoder path.
+    if (!equals(config, hspi_->Init)) {
+        __HAL_SPI_DISABLE(hspi_);
+        hspi_->Init = config;
+        WRITE_REG(hspi_->Instance->CR1,
+                  (config.Mode | config.Direction | config.DataSize |
+                   config.CLKPolarity | config.CLKPhase | (config.NSS & SPI_CR1_SSM) |
+                   config.BaudRatePrescaler | config.FirstBit | config.CRCCalculation));
+        WRITE_REG(hspi_->Instance->CR2,
+                  (((config.NSS >> 16U) & SPI_CR2_SSOE) | config.TIMode));
+        __HAL_SPI_ENABLE(hspi_);
+    }
+
+    // PL high captures the three parallel bytes; PL low enables serial shift.
+    latch_gpio.write(true);
+    if (latch_high_us != 0) delay_us(latch_high_us);
+    latch_gpio.write(false);
+    delay_us(3U);
+    const HAL_StatusTypeDef status = HAL_SPI_Receive(
+        hspi_, rx_buf, (uint16_t)length, timeout_ms);
+    latch_gpio.write(true);
+
+    bool start_queued = false;
+    CRITICAL_SECTION() {
+        bus_reserved_ = false;
+        if (task_list_ && !async_active_) {
+            async_active_ = true;
+            start_queued = true;
+        }
+    }
+    if (start_queued) start_async_queue();
+    return status == HAL_OK;
 }
 
 void Stm32SpiArbiter::on_complete() {
@@ -154,12 +245,15 @@ void Stm32SpiArbiter::on_complete() {
         (*task_list_->on_complete)(task_list_->on_complete_ctx, true);
     }
 
-    // Start next task if any
+    // Start next task if any. A task may have been appended by the callback,
+    // so remove the completed head only after that callback returns.
     SpiTask* next = nullptr;
     CRITICAL_SECTION() {
-        next = task_list_ = task_list_->next;
+        task_list_ = task_list_->next;
+        next = task_list_;
+        if (!next) async_active_ = false;
     }
     if (next) {
-        start();
+        start_async_queue();
     }
 }

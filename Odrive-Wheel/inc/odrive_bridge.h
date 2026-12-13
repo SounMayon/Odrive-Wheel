@@ -5,6 +5,8 @@
 #ifndef ODRIVE_BRIDGE_H_
 #define ODRIVE_BRIDGE_H_
 
+#include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -64,12 +66,13 @@ uint32_t odrive_bridge_get_encoder_error(void);
 uint32_t odrive_bridge_get_controller_error(void);
 
 // Snapshot dos contadores de SPI ABS do encoder pra debugar AS5047.
-// Preenche o struct com: ok_count, fail_parity, fail_ef, fail_xfer, last_rx.
+// Preenche com contadores de amostras válidas, falhas de protocolo/HAL e skips por contenção.
 struct encraw_snap_t {
     unsigned int ok_count;
     unsigned int fail_parity;
     unsigned int fail_ef;
     unsigned int fail_xfer;
+    unsigned int arbiter_skip;
     unsigned int last_rx;       // raw 16-bit recebido na última transação
     unsigned int pos_abs;       // último pos_abs (que só atualiza quando validação passa)
 };
@@ -113,6 +116,16 @@ struct mt6835_snap_t {
     int cal_state;     // reg 0x113[7:6]: 0 none, 1 running, 2 failed, 3 ok; -1 = leitura falhou
 };
 void odrive_bridge_mt6835_get_status(struct mt6835_snap_t *snap);
+
+// Runtime flash exclusion shared with Motor::arm. The arm reservation closes
+// the race between flash acquisition and mechanical-brake release.
+bool odrive_bridge_flash_begin(void);
+bool odrive_bridge_flash_recovery_begin(void);
+void odrive_bridge_flash_end(void);
+bool odrive_bridge_flash_arm_begin(void);
+void odrive_bridge_flash_arm_end(void);
+void odrive_bridge_flash_set_storage_ready(bool ready);
+void odrive_bridge_flash_status(char *buf, size_t buf_size);
 
 #ifdef __cplusplus
 }

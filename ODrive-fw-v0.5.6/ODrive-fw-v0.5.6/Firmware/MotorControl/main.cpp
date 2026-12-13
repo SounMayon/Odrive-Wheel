@@ -29,6 +29,8 @@ extern "C" void odrive_bridge_start_enc_thread(void);
 // do_fast_checks() pode disparar OVER_VOLTAGE transiente antes do
 // ffb_task_init corrigir o scale.
 extern "C" void ffb_init_storage_early(void);
+extern "C" bool odrive_bridge_flash_begin(void);
+extern "C" void odrive_bridge_flash_end(void);
 
 #if defined(STM32F405xx)
 // Place FreeRTOS heap in core coupled memory for better performance
@@ -171,34 +173,45 @@ static bool config_apply_all() {
 }
 
 bool ODrive::save_configuration(void) {
-    bool success;
+    if (!odrive_bridge_flash_begin()) {
+        return false;
+    }
+
+    bool success = false;
+    bool any_armed = false;
 
     CRITICAL_SECTION() {
-        bool any_armed = std::any_of(axes.begin(), axes.end(),
+        any_armed = std::any_of(axes.begin(), axes.end(),
             [](auto& axis){ return axis.motor_.is_armed_; });
-        if (any_armed) {
-            return false;
+        if (!any_armed) {
+            size_t config_size = 0;
+            success = config_manager.prepare_store()
+                   && config_write_all()
+                   && config_manager.start_store(&config_size)
+                   && config_write_all()
+                   && config_manager.finish_store();
+
+            // FIXME: during save_configuration we might miss some interrupts
+            // because the CPU gets halted during a flash erase. Missing events
+            // (encoder updates, step/dir steps) is not good so to be sure we just
+            // reboot.
+            NVIC_SystemReset();
         }
-
-        size_t config_size = 0;
-        success = config_manager.prepare_store()
-               && config_write_all()
-               && config_manager.start_store(&config_size)
-               && config_write_all()
-               && config_manager.finish_store();
-
-        // FIXME: during save_configuration we might miss some interrupts
-        // because the CPU gets halted during a flash erase. Missing events
-        // (encoder updates, step/dir steps) is not good so to be sure we just
-        // reboot.
-        NVIC_SystemReset();
     }
+
+    odrive_bridge_flash_end();
+    if (any_armed) return false;
 
     return success;
 }
 
 void ODrive::erase_configuration(void) {
+    if (!odrive_bridge_flash_begin()) {
+        return;
+    }
+
     NVM_erase();
+    odrive_bridge_flash_end();
 
     // FIXME: this reboot is a workaround because we don't want the next save_configuration
     // to write back the old configuration from RAM to NVM. The proper action would

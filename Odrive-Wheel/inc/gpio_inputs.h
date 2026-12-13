@@ -15,6 +15,7 @@
 //                 rpt.RX/RY/RZ/Slider conforme idx) — só GPIOs 1-4
 //   3 = zerowheel(digital input, pull-up interno; edge-detect high→low
 //                 chama ffb_axis_zeroenc() — zera posição do volante)
+//   4 = HEF4021BT (GPIO 6 somente; PB2 controla PL)
 //
 // Leitura: chamada gpio_inputs_update_report() é feita pelo ffb_thread
 // a 1 kHz dentro de tud_hid_ready() — popula buttons + axes diretamente
@@ -46,6 +47,7 @@ extern "C" {
 // atual em RAM (igual ao botão "Zero wheel position" do tool). NÃO
 // persiste em flash automaticamente — só com sys.save! explícito.
 #define GPIO_INPUT_ZEROWHEEL  3
+#define GPIO_INPUT_HEF4021    4
 
 // Quantos GPIOs gerenciamos. Indexados internamente como 0..4
 // (= GPIO 1, 2, 3, 4, 6 — note o salto, GPIO 5 não existe externamente

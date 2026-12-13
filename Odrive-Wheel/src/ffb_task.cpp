@@ -20,6 +20,10 @@
 #include "ffb_defs.h"
 #include "cmsis_os.h"
 #include "tusb.h"
+#include "hef_eeprom_migration.h"
+#include "eeprom_boot_policy.h"
+#include "eeprom_format_recovery.h"
+#include "t300_buttons.h"
 
 #include "odrive_bridge.h"
 
@@ -493,11 +497,92 @@ extern "C" {
 
 // Captura o return code do EE_Init de boot pra debug via sys.eedump
 static volatile uint16_t s_boot_ee_init_rc = 0xFFFF;
+static volatile uint16_t s_boot_ee_format_rc = 0xFFFF;
+static volatile uint16_t s_boot_ee_cookie_write_rc = 0xFFFF;
+static volatile uint16_t s_boot_ee_cookie_rc = 0xFFFF;
+static volatile uint16_t s_boot_ee_cookie = 0xFFFF;
+static volatile uint8_t s_boot_storage_status = EEPROM_BOOT_PAGE_READ_ERROR;
 
 // Flag estático pra ffb_init_storage_early() ser idempotente — pode ser
 // chamado por main.cpp antes do ADC começar E também por ffb_task_init()
 // como fallback se o early call não rodou.
 static bool s_storage_initialized = false;
+
+static void t300_buttons_thread(void*) {
+    for (;;) {
+        (void)t300_buttons_update();
+        osDelay(5U);
+    }
+}
+
+static bool eeprom_migration_read(void *context, uint16_t address, uint16_t *value) {
+    (void)context;
+    return EE_ReadVariable(address, value) == 0;
+}
+
+static bool eeprom_migration_write(void *context, uint16_t address, uint16_t value) {
+    (void)context;
+    return EE_WriteVariable(address, value) == 0;
+}
+
+static int eeprom_boot_read_page_headers(void *context, uint16_t *page0,
+                                         uint16_t *page1) {
+    (void)context;
+    if (!page0 || !page1) return -1;
+    *page0 = *(volatile uint16_t*)PAGE0_BASE_ADDRESS;
+    *page1 = *(volatile uint16_t*)PAGE1_BASE_ADDRESS;
+    return 0;
+}
+
+static int eeprom_boot_pages_fully_erased(void *context) {
+    (void)context;
+    const uint32_t page_bases[2] = { PAGE0_BASE_ADDRESS, PAGE1_BASE_ADDRESS };
+    for (uint8_t page = 0; page < 2; ++page) {
+        for (uint32_t address = page_bases[page];
+             address < page_bases[page] + PAGE_SIZE; address += 2U) {
+            if (*(volatile uint16_t*)address != 0xFFFFU) return 0;
+        }
+    }
+    return 1;
+}
+
+static int eeprom_boot_records_empty(void *context) {
+    (void)context;
+    const uint32_t page_bases[2] = { PAGE0_BASE_ADDRESS, PAGE1_BASE_ADDRESS };
+    for (uint8_t page = 0; page < 2; ++page) {
+        for (uint32_t address = page_bases[page] + 4U;
+             address < page_bases[page] + PAGE_SIZE; address += 4U) {
+            if (*(volatile uint32_t*)address != 0xFFFFFFFFUL) return 0;
+        }
+    }
+    return 1;
+}
+
+static uint16_t eeprom_boot_init_recoverable(void *context) {
+    (void)context;
+    return EE_Init();
+}
+
+static uint16_t eeprom_boot_format_verified_blank(void *context) {
+    (void)context;
+    return (uint16_t)EE_Format();
+}
+
+static uint16_t eeprom_boot_read_cookie(void *context, uint16_t *cookie) {
+    (void)context;
+    return EE_ReadVariable(ADR_FLASH_VERSION, cookie);
+}
+
+static uint16_t eeprom_boot_write_cookie(void *context, uint16_t cookie) {
+    (void)context;
+    return EE_WriteVariable(ADR_FLASH_VERSION, cookie);
+}
+
+static int eeprom_boot_migrate_v5(void *context) {
+    (void)context;
+    return hef_eeprom_migrate_patched_v5(
+        nullptr, eeprom_migration_read, eeprom_migration_write) ? 1 : 0;
+}
 
 // Inicialização CRÍTICA da EEPROM emulada + carga do vbus_divider.
 // Esta função PRECISA ser chamada ANTES de start_general_purpose_adc() em
@@ -515,7 +600,16 @@ static bool s_storage_initialized = false;
 extern "C" void ffb_init_storage_early(void) {
     if (s_storage_initialized) return;
 
-    HAL_FLASH_Unlock();
+    s_storage_initialized = false;
+    odrive_bridge_flash_set_storage_ready(false);
+
+    const HAL_StatusTypeDef unlock_rc = HAL_FLASH_Unlock();
+    if (unlock_rc != HAL_OK) {
+        s_boot_storage_status = EEPROM_BOOT_FLASH_UNLOCK_ERROR;
+        s_boot_ee_init_rc = (uint16_t)unlock_rc;
+        (void)HAL_FLASH_Lock();
+        return;
+    }
     // STM32F4 latch nas flags de erro de flash (PGAERR/PGSERR/WRPERR/PGPERR).
     // Se ODrive (ou qualquer outro código antes de nós) deixou alguma seteada,
     // FLASH_WaitForLastOperation retorna HAL_ERROR em CASCATA pra todas as
@@ -523,27 +617,38 @@ extern "C" void ffb_init_storage_early(void) {
     __HAL_FLASH_CLEAR_FLAG(FLASH_FLAG_EOP    | FLASH_FLAG_OPERR  |
                            FLASH_FLAG_WRPERR | FLASH_FLAG_PGAERR |
                            FLASH_FLAG_PGSERR | FLASH_FLAG_PGPERR);
-    s_boot_ee_init_rc = EE_Init();
-
-    // Cookie de versão de layout. Se EE foi formatada por uma versão antiga
-    // do firmware com layout diferente, os dados velhos NÃO devem ser
-    // interpretados como válidos. Lê ADR_FLASH_VERSION; se não bater com
-    // EE_LAYOUT_VERSION, formata. Também trata EE_Init failed.
-    {
-        uint16_t stored_version = 0;
-        uint16_t rc = EE_ReadVariable(ADR_FLASH_VERSION, &stored_version);
-        bool needs_format = (s_boot_ee_init_rc != 0) ||
-                            (rc == NO_VALID_PAGE) ||
-                            (rc == 0 && stored_version != EE_LAYOUT_VERSION);
-        if (needs_format) {
-            __HAL_FLASH_CLEAR_FLAG(FLASH_FLAG_EOP    | FLASH_FLAG_OPERR  |
-                                   FLASH_FLAG_WRPERR | FLASH_FLAG_PGAERR |
-                                   FLASH_FLAG_PGSERR | FLASH_FLAG_PGPERR);
-            EE_Format();
-            EE_WriteVariable(ADR_FLASH_VERSION, EE_LAYOUT_VERSION);
-        }
+    const eeprom_boot_ops_t boot_ops = {
+        nullptr,
+        eeprom_boot_read_page_headers,
+        eeprom_boot_pages_fully_erased,
+        eeprom_boot_records_empty,
+        eeprom_boot_init_recoverable,
+        eeprom_boot_format_verified_blank,
+        eeprom_boot_read_cookie,
+        eeprom_boot_write_cookie,
+        eeprom_boot_migrate_v5
+    };
+    const eeprom_boot_result_t boot = eeprom_boot_run(&boot_ops);
+    s_boot_storage_status = (uint8_t)boot.status;
+    s_boot_ee_init_rc = boot.init_rc;
+    s_boot_ee_format_rc = boot.format_rc;
+    s_boot_ee_cookie_write_rc = boot.cookie_write_rc;
+    s_boot_ee_cookie_rc = boot.cookie_read_rc;
+    s_boot_ee_cookie = boot.cookie_value;
+    const HAL_StatusTypeDef lock_rc = HAL_FLASH_Lock();
+    if (lock_rc != HAL_OK) {
+        s_boot_storage_status = EEPROM_BOOT_FLASH_LOCK_ERROR;
+        return;
     }
-    HAL_FLASH_Lock();
+
+    const bool storage_ok = boot.status == EEPROM_BOOT_READY_V4
+                         || boot.status == EEPROM_BOOT_FORMATTED_BLANK
+                         || boot.status == EEPROM_BOOT_MIGRATED_V5;
+    if (!storage_ok) {
+        // An unknown, inaccessible, or corrupt EEPROM is never auto-formatted.
+        // Keep motor arming and runtime flash operations inhibited.
+        return;
+    }
 
     // VBUS divider configurável. Carrega da EE (se válido) e recalcula
     // g_vbus_voltage_scale ANTES do ADC começar a rodar. Default 19 (MKS
@@ -597,6 +702,11 @@ extern "C" void ffb_init_storage_early(void) {
     // silenciosamente — bug: EQ gains salvos nunca eram restaurados no boot.
 
     s_storage_initialized = true;
+    odrive_bridge_flash_set_storage_ready(true);
+}
+
+extern "C" int ffb_storage_ready(void) {
+    return s_storage_initialized ? 1 : 0;
 }
 
 // Restaura ganhos EQ (WEIGHT/CHASSIS/ROAD) da EEPROM pro EqCascade em
@@ -658,7 +768,7 @@ extern "C" void ffb_task_init(void) {
     ffb_load_axis_params_internal();
     {
         uint16_t mg;
-        if (Flash_Read(0x04F0, &mg, false) && mg != 0xFFFF && mg <= 255) {
+        if (Flash_Read(ADR_GLOBAL_GAIN, &mg, false) && mg != 0xFFFF && mg <= 255) {
             s_effects_calc->setGain((uint8_t)mg);
         }
     }
@@ -667,6 +777,11 @@ extern "C" void ffb_task_init(void) {
 
     osThreadDef(ffbThread, ffb_thread, osPriorityAboveNormal, 0, 2048 / sizeof(StackType_t));
     osThreadCreate(osThread(ffbThread), NULL);
+
+    // Keep the 200 Hz HEF polling outside the 1 kHz FFB loop.
+    osThreadDef(t300ButtonsThread, t300_buttons_thread, osPriorityLow, 0,
+                512 / sizeof(StackType_t));
+    osThreadCreate(osThread(t300ButtonsThread), NULL);
 }
 
 // Lê axis params da EEPROM. Se algum endereço retornar erro (primeira boot
@@ -1046,13 +1161,25 @@ extern "C" {
 // pra diagnóstico de persistência.
 static volatile int s_last_save_writes = 0;
 static volatile int s_last_save_errors = 0;
+static volatile bool s_save_has_run = false;
 
 extern "C" int ffb_save_flash(void) {
     if (!s_effects_calc) return 0;
+    // Refuse the complete multi-field save while any axis can move, and keep
+    // motor arming blocked until every EEPROM write is finished.
+    if (!odrive_bridge_flash_begin()) return 0;
     s_last_save_writes = 0;
     s_last_save_errors = 0;
+    s_save_has_run = true;
 
-    HAL_FLASH_Unlock();
+    const HAL_StatusTypeDef unlock_rc = HAL_FLASH_Unlock();
+    if (unlock_rc != HAL_OK) {
+        s_last_save_errors = 1;
+        s_save_has_run = true;
+        (void)HAL_FLASH_Lock();
+        odrive_bridge_flash_end();
+        return 0;
+    }
     // Phase 4.x — limpa flags de erro latched (ver ffb_task_init pra explicação).
     __HAL_FLASH_CLEAR_FLAG(FLASH_FLAG_EOP    | FLASH_FLAG_OPERR  |
                            FLASH_FLAG_WRPERR | FLASH_FLAG_PGAERR |
@@ -1060,11 +1187,14 @@ extern "C" int ffb_save_flash(void) {
     // EE_Init é chamado no boot (ffb_task_init). Redundância aqui foi removida
     // após Phase 3.13 — cada chamada de EE_Init pode triggerar erase em estados
     // raros (VALID+VALID transitório), o que adiciona latência e complexidade.
-    s_effects_calc->saveFlash();   // gains spring/damper/friction/inertia + filtros
+    unsigned effects_writes = 0U, effects_errors = 0U;
+    (void)s_effects_calc->saveFlashChecked(&effects_writes, &effects_errors);
+    s_last_save_writes += (int)effects_writes;
+    s_last_save_errors += (int)effects_errors;
 
     // Master gain (global_gain) — não está no saveFlash do EffectsCalculator.
-    // Endereço 0x04F0 (slot livre da VirtAddVarTab).
-    if (!Flash_Write(0x04F0, (uint16_t)s_effects_calc->getGlobalGain())) s_last_save_errors++;
+    // Master gain is listed in VirtAddVarTab so page transfers retain it.
+    if (!Flash_Write(ADR_GLOBAL_GAIN, (uint16_t)s_effects_calc->getGlobalGain())) s_last_save_errors++;
     s_last_save_writes++;
 
     // Phase 4.x — divisor VBUS (hw config, não axis-specific).
@@ -1171,32 +1301,75 @@ extern "C" int ffb_save_flash(void) {
 
     // Phase 4.x — GPIO inputs config (12 writes: 3 entries × 4 GPIOs)
     {
+        int t300_writes = 0, t300_errors = 0;
+        t300_buttons_save(&t300_writes, &t300_errors);
+        s_last_save_writes += t300_writes;
+        s_last_save_errors += t300_errors;
+
         int g_writes = 0, g_errors = 0;
         gpio_inputs_save(&g_writes, &g_errors);
         s_last_save_writes += g_writes;
         s_last_save_errors += g_errors;
     }
 
-    HAL_FLASH_Lock();
+    const HAL_StatusTypeDef lock_rc = HAL_FLASH_Lock();
+    if (lock_rc != HAL_OK) ++s_last_save_errors;
+    odrive_bridge_flash_end();
     return s_last_save_errors == 0 ? 1 : 0;
 }
 
 extern "C" int ffb_save_writes(void) { return s_last_save_writes; }
 extern "C" int ffb_save_errors(void) { return s_last_save_errors; }
+extern "C" int ffb_save_status(char *buf, int bufsize) {
+    if (!buf || bufsize <= 0) return -1;
+    if (!s_save_has_run) {
+        snprintf(buf, (size_t)bufsize, "not_run");
+        return 0;
+    }
+    snprintf(buf, (size_t)bufsize, "%s writes=%d errors=%d",
+             s_last_save_errors == 0 ? "OK" : "FAIL",
+             (int)s_last_save_writes, (int)s_last_save_errors);
+    return 0;
+}
 
-// Phase 3.5 — diagnóstico EEPROM: write+read um valor conhecido em endereço
-// reservado (0x04F1) e reporta sucesso/falha no nível baixo.
+// Diagnostic writes run only on EXEC; GET reports this cached result.
+static volatile bool s_eetest_has_run = false;
+static volatile int s_eetest_last_result = -1;
+static volatile uint16_t s_eetest_last_want = 0;
+static volatile uint16_t s_eetest_last_got = 0xFFFFU;
 extern "C" int ffb_eetest(uint16_t want, uint16_t *got_out) {
+    s_eetest_has_run = true;
+    s_eetest_last_want = want;
+    s_eetest_last_got = 0xFFFFU;
+    s_eetest_last_result = -1;
+    if (!odrive_bridge_flash_begin()) return -1;
     HAL_FLASH_Unlock();
     __HAL_FLASH_CLEAR_FLAG(FLASH_FLAG_EOP    | FLASH_FLAG_OPERR  |
                            FLASH_FLAG_WRPERR | FLASH_FLAG_PGAERR |
                            FLASH_FLAG_PGSERR | FLASH_FLAG_PGPERR);
     bool wok = Flash_Write(0x04F1, want);
     HAL_FLASH_Lock();
+    odrive_bridge_flash_end();
     uint16_t got = 0xFFFF;
     bool rok = Flash_Read(0x04F1, &got, false);
     if (got_out) *got_out = got;
-    return (wok && rok && got == want) ? 1 : 0;
+    const int result = (wok && rok && got == want) ? 1 : 0;
+    s_eetest_last_got = got;
+    s_eetest_last_result = result;
+    return result;
+}
+
+extern "C" int ffb_eetest_status(char *buf, int bufsize) {
+    if (!buf || bufsize <= 0) return -1;
+    if (!s_eetest_has_run) {
+        snprintf(buf, (size_t)bufsize, "not_run");
+        return 0;
+    }
+    snprintf(buf, (size_t)bufsize, "%s want=%04X got=%04X",
+             s_eetest_last_result == 1 ? "PASS"
+             : s_eetest_last_result == 0 ? "FAIL" : "BLOCKED",
+             (unsigned)s_eetest_last_want, (unsigned)s_eetest_last_got);
+    return 0;
 }
 
 // Diagnóstico cru das pages do EEPROM emulado. Reporta:
@@ -1207,90 +1380,87 @@ extern "C" int ffb_eetest(uint16_t want, uint16_t *got_out) {
 extern "C" {
 #include "eeprom.h"
 }
-extern "C" void ffb_eedump(char *buf, int bufsize) {
-    if (!buf || bufsize < 96) { if (buf && bufsize > 0) buf[0] = 0; return; }
+extern "C" int ffb_eedump(char *buf, int bufsize) {
+    if (!buf || bufsize < 96) { if (buf && bufsize > 0) buf[0] = 0; return 0; }
     uint16_t p0_pre = *(volatile uint16_t*)PAGE0_BASE_ADDRESS;
     uint16_t p1_pre = *(volatile uint16_t*)PAGE1_BASE_ADDRESS;
-
-    HAL_FLASH_Unlock();
-    __HAL_FLASH_CLEAR_FLAG(FLASH_FLAG_EOP    | FLASH_FLAG_OPERR  |
-                           FLASH_FLAG_WRPERR | FLASH_FLAG_PGAERR |
-                           FLASH_FLAG_PGSERR | FLASH_FLAG_PGPERR);
-    uint16_t init_rc = EE_Init();
-    uint16_t wrc = EE_WriteVariable(0x04F2, 0x5A5A);
-    uint32_t hal_err = HAL_FLASH_GetError();
-    HAL_FLASH_Lock();
-
     uint16_t got = 0xFFFF;
-    uint16_t rrc = EE_ReadVariable(0x04F2, &got);
-
-    uint16_t p0_post = *(volatile uint16_t*)PAGE0_BASE_ADDRESS;
-    uint16_t p1_post = *(volatile uint16_t*)PAGE1_BASE_ADDRESS;
+    const uint16_t cookie_rc = EE_ReadVariable(ADR_FLASH_VERSION, &got);
 
     snprintf(buf, bufsize,
-             "pre=%04X/%04X post=%04X/%04X bootRC=%u init=%u wrc=%u rrc=%u got=%04X halErr=%lX",
-             (unsigned)p0_pre,  (unsigned)p1_pre,
-             (unsigned)p0_post, (unsigned)p1_post,
+             "p0=%04X p1=%04X ready=%u boot=%s init=%u fmt=%u cw=%u cr=%u cookie=%04X",
+             (unsigned)p0_pre, (unsigned)p1_pre,
+             s_storage_initialized ? 1U : 0U,
+             eeprom_boot_status_name((eeprom_boot_status_t)s_boot_storage_status),
              (unsigned)s_boot_ee_init_rc,
-             (unsigned)init_rc, (unsigned)wrc, (unsigned)rrc,
-             (unsigned)got, (unsigned long)hal_err);
+             (unsigned)s_boot_ee_format_rc,
+             (unsigned)s_boot_ee_cookie_write_rc, (unsigned)cookie_rc,
+             (unsigned)got);
+    return 0;
 }
 
-// Phase 4.x — escape hatch: força format completo do EE com clear error
-// flags. Usar quando bootRC != 0 e sys.save! continua falhando, ou quando
-// suspeitamos de estado corrompido das pages. Reporta status de cada etapa
-// pra diagnóstico.
-extern "C" void ffb_eeformat(char *buf, int bufsize) {
-    if (!buf || bufsize < 96) { if (buf && bufsize > 0) buf[0] = 0; return; }
+extern "C" int ffb_eeformat_status(char *buf, int bufsize) {
+    if (!buf || bufsize <= 0) return -1;
+    const uint16_t page0 = *(volatile uint16_t*)PAGE0_BASE_ADDRESS;
+    const uint16_t page1 = *(volatile uint16_t*)PAGE1_BASE_ADDRESS;
+    snprintf(buf, (size_t)bufsize, "ready=%u boot=%s p0=%04X p1=%04X",
+             s_storage_initialized ? 1U : 0U,
+             eeprom_boot_status_name((eeprom_boot_status_t)s_boot_storage_status),
+             (unsigned)page0, (unsigned)page1);
+    return 0;
+}
 
-    HAL_FLASH_Unlock();
-    __HAL_FLASH_CLEAR_FLAG(FLASH_FLAG_EOP    | FLASH_FLAG_OPERR  |
-                           FLASH_FLAG_WRPERR | FLASH_FLAG_PGAERR |
-                           FLASH_FLAG_PGSERR | FLASH_FLAG_PGPERR);
+// Destructive recovery, invoked only after explicit two-step command auth.
+// A successful format leaves arming disabled until the board is rebooted, so
+// stale in-RAM settings cannot be saved back over the freshly formatted EE.
+extern "C" int ffb_eeformat(char *buf, int bufsize) {
+    if (!buf || bufsize < 96) { if (buf && bufsize > 0) buf[0] = 0; return -1; }
+    if (!odrive_bridge_flash_recovery_begin()) {
+        snprintf(buf, (size_t)bufsize, "blocked: axes must be idle and flash free");
+        return -1;
+    }
 
-    // Erase explícito de PAGE0 (S1) — não confia em VerifyPageFullyErased
-    FLASH_EraseInitTypeDef pE0;
-    pE0.TypeErase = FLASH_TYPEERASE_SECTORS;
-    pE0.Sector = PAGE0_ID;
-    pE0.NbSectors = 1;
-    pE0.VoltageRange = VOLTAGE_RANGE;
-    uint32_t err0 = 0;
-    HAL_StatusTypeDef rc_e0 = HAL_FLASHEx_Erase(&pE0, &err0);
-    uint32_t hal0 = HAL_FLASH_GetError();
+    s_storage_initialized = false;
+    odrive_bridge_flash_set_storage_ready(false);
 
-    // Programa VALID_PAGE em PAGE0_BASE (header)
-    __HAL_FLASH_CLEAR_FLAG(FLASH_FLAG_EOP    | FLASH_FLAG_OPERR  |
-                           FLASH_FLAG_WRPERR | FLASH_FLAG_PGAERR |
-                           FLASH_FLAG_PGSERR | FLASH_FLAG_PGPERR);
-    HAL_StatusTypeDef rc_pgm = HAL_FLASH_Program(TYPEPROGRAM_HALFWORD,
-                                                 PAGE0_BASE_ADDRESS, VALID_PAGE);
+    const HAL_StatusTypeDef unlock_rc = HAL_FLASH_Unlock();
+    eeprom_format_recovery_result_t format_result = {
+        EEPROM_FORMAT_RECOVERY_FORMAT_ERROR, (uint16_t)unlock_rc,
+        0xFFFFU, 0xFFFFU, 0xFFFFU
+    };
+    if (unlock_rc == HAL_OK) {
+        __HAL_FLASH_CLEAR_FLAG(FLASH_FLAG_EOP    | FLASH_FLAG_OPERR  |
+                               FLASH_FLAG_WRPERR | FLASH_FLAG_PGAERR |
+                               FLASH_FLAG_PGSERR | FLASH_FLAG_PGPERR);
+        format_result = eeprom_format_recovery_run(
+            nullptr, EE_LAYOUT_VERSION, eeprom_boot_format_verified_blank,
+            eeprom_boot_write_cookie, eeprom_boot_read_cookie);
+    }
 
-    // Erase explícito de PAGE1 (S2)
-    __HAL_FLASH_CLEAR_FLAG(FLASH_FLAG_EOP    | FLASH_FLAG_OPERR  |
-                           FLASH_FLAG_WRPERR | FLASH_FLAG_PGAERR |
-                           FLASH_FLAG_PGSERR | FLASH_FLAG_PGPERR);
-    FLASH_EraseInitTypeDef pE1;
-    pE1.TypeErase = FLASH_TYPEERASE_SECTORS;
-    pE1.Sector = PAGE1_ID;
-    pE1.NbSectors = 1;
-    pE1.VoltageRange = VOLTAGE_RANGE;
-    uint32_t err1 = 0;
-    HAL_StatusTypeDef rc_e1 = HAL_FLASHEx_Erase(&pE1, &err1);
-    uint32_t hal1 = HAL_FLASH_GetError();
+    const HAL_StatusTypeDef lock_rc = HAL_FLASH_Lock();
+    odrive_bridge_flash_end();
 
-    // Re-escreve cookie de layout
-    EE_WriteVariable(ADR_FLASH_VERSION, EE_LAYOUT_VERSION);
-
-    HAL_FLASH_Lock();
-
-    uint16_t p0_post = *(volatile uint16_t*)PAGE0_BASE_ADDRESS;
-    uint16_t p1_post = *(volatile uint16_t*)PAGE1_BASE_ADDRESS;
-
-    snprintf(buf, bufsize,
-             "e0=%u pgm=%u e1=%u hal0=%lX hal1=%lX p0=%04X p1=%04X",
-             (unsigned)rc_e0, (unsigned)rc_pgm, (unsigned)rc_e1,
-             (unsigned long)hal0, (unsigned long)hal1,
-             (unsigned)p0_post, (unsigned)p1_post);
+    s_boot_ee_format_rc = format_result.format_rc;
+    s_boot_ee_cookie_write_rc = format_result.cookie_write_rc;
+    s_boot_ee_cookie_rc = format_result.cookie_read_rc;
+    s_boot_ee_cookie = format_result.cookie_value;
+    const bool success = format_result.status == EEPROM_FORMAT_RECOVERY_OK
+                      && unlock_rc == HAL_OK && lock_rc == HAL_OK;
+    s_boot_storage_status = (uint8_t)(success ? EEPROM_BOOT_FORMATTED_BLANK
+        : (unlock_rc != HAL_OK || lock_rc != HAL_OK) ? EEPROM_BOOT_FORMAT_ERROR
+        : format_result.status == EEPROM_FORMAT_RECOVERY_FORMAT_ERROR ? EEPROM_BOOT_FORMAT_ERROR
+        : format_result.status == EEPROM_FORMAT_RECOVERY_COOKIE_WRITE_ERROR ? EEPROM_BOOT_COOKIE_WRITE_ERROR
+        : format_result.status == EEPROM_FORMAT_RECOVERY_COOKIE_READ_ERROR ? EEPROM_BOOT_COOKIE_READ_ERROR
+        : EEPROM_BOOT_COOKIE_VERIFY_ERROR);
+    snprintf(buf, (size_t)bufsize,
+             "unlockRC=%u formatRC=%u cookieWriteRC=%u cookieReadRC=%u lockRC=%u cookie=%04X ready=0 %s",
+             (unsigned)unlock_rc, (unsigned)format_result.format_rc,
+             (unsigned)format_result.cookie_write_rc,
+             (unsigned)format_result.cookie_read_rc,
+             (unsigned)lock_rc,
+             (unsigned)format_result.cookie_value,
+             success ? "reboot required" : "recovery failed; arming remains blocked");
+    return success ? 0 : -1;
 }
 
 // Axis params (axis.range / axis.maxtorque / axis.fxratio) — persistem via

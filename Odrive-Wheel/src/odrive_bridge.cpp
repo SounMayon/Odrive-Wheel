@@ -4,6 +4,7 @@
 
 #include "odrive_bridge.h"
 #include "AxisSafety.h"
+#include "flash_guard.h"
 #include "odrive_main.h"
 #include <cmsis_os.h>
 
@@ -150,6 +151,7 @@ extern "C" void odrive_bridge_enc_get_raw(struct encraw_snap_t *snap) {
     snap->fail_parity = e.abs_spi_fail_parity_;
     snap->fail_ef     = e.abs_spi_fail_ef_;
     snap->fail_xfer   = e.abs_spi_fail_xfer_;
+    snap->arbiter_skip = e.abs_spi_arbiter_skip_;
     snap->last_rx     = e.abs_spi_last_rx_;
     snap->pos_abs     = e.pos_abs_;
 }
@@ -244,4 +246,79 @@ extern "C" void odrive_bridge_mt6835_get_status(struct mt6835_snap_t *snap) {
     // 0=sem cal, 1=rodando, 2=falhou, 3=sucesso. -1 = leitura SPI falhou.
     uint8_t cal_reg = 0;
     snap->cal_state = e.mt6835_read_reg(0x113, &cal_reg) ? ((cal_reg >> 6) & 0x3) : -1;
+}
+
+// Runtime flash exclusion shared with Motor::arm. Every state transition and
+// reservation is serialized in a critical section; no HAL flash call runs in it.
+static flash_guard_t s_flash_guard{};
+
+static void flash_guard_read_axes(flash_guard_axis_t (&now)[AXIS_COUNT]) {
+    for (size_t i = 0; i < AXIS_COUNT; ++i) {
+        now[i].armed = axes[i].motor_.is_armed_;
+        now[i].state_requested = axes[i].requested_state_ != Axis::AXIS_STATE_UNDEFINED;
+        now[i].state_active = axes[i].current_state_ != Axis::AXIS_STATE_IDLE
+                           && axes[i].current_state_ != Axis::AXIS_STATE_UNDEFINED;
+    }
+}
+
+extern "C" bool odrive_bridge_flash_begin(void) {
+    bool allowed = false;
+    CRITICAL_SECTION() {
+        flash_guard_axis_t now[AXIS_COUNT];
+        flash_guard_read_axes(now);
+        allowed = flash_guard_try_begin(&s_flash_guard, now, AXIS_COUNT);
+    }
+    return allowed;
+}
+
+extern "C" bool odrive_bridge_flash_recovery_begin(void) {
+    bool allowed = false;
+    CRITICAL_SECTION() {
+        flash_guard_axis_t now[AXIS_COUNT];
+        flash_guard_read_axes(now);
+        allowed = flash_guard_try_begin_recovery(&s_flash_guard, now,
+                                                 AXIS_COUNT);
+    }
+    return allowed;
+}
+
+extern "C" void odrive_bridge_flash_end(void) {
+    CRITICAL_SECTION() {
+        flash_guard_finish(&s_flash_guard);
+    }
+}
+
+extern "C" bool odrive_bridge_flash_arm_begin(void) {
+    bool allowed = false;
+    CRITICAL_SECTION() {
+        allowed = flash_guard_arm_begin(&s_flash_guard);
+    }
+    return allowed;
+}
+
+extern "C" void odrive_bridge_flash_arm_end(void) {
+    CRITICAL_SECTION() {
+        flash_guard_arm_end(&s_flash_guard);
+    }
+}
+
+extern "C" void odrive_bridge_flash_set_storage_ready(bool ready) {
+    CRITICAL_SECTION() {
+        flash_guard_set_storage_ready(&s_flash_guard, ready);
+    }
+}
+
+extern "C" void odrive_bridge_flash_status(char *buf, size_t buf_size) {
+    flash_guard_t guard{};
+    flash_guard_verdict_t verdict = FLASH_GUARD_ALLOWED;
+    CRITICAL_SECTION() {
+        flash_guard_axis_t now[AXIS_COUNT];
+        flash_guard_read_axes(now);
+        guard = s_flash_guard;
+        verdict = guard.storage_ready
+                ? flash_guard_check(now, AXIS_COUNT,
+                                    guard.busy || guard.arm_in_progress != 0)
+                : FLASH_GUARD_NOT_READY;
+    }
+    flash_guard_format_status(&guard, verdict, buf, buf_size);
 }

@@ -14,9 +14,12 @@
 
 #include "cmdparser.h"
 #include "odrive_bridge.h"
+#include "eeprom_recovery_auth.h"
 #include "FreeRTOS.h"
 #include "task.h"
 #include "stm32f4xx_hal.h"
+#include "Drivers/STM32/stm32_system.h"
+#include "utils.hpp"
 #include <stdio.h>
 #include <string.h>
 #include <cstdlib>
@@ -179,8 +182,10 @@ static int h_sys_heap(uint8_t, CmdType, const char*, char *r, size_t s) {
 extern "C" int ffb_save_flash(void);
 extern "C" int ffb_save_writes(void);
 extern "C" int ffb_save_errors(void);
+extern "C" int ffb_save_status(char *r, int s);
 static int h_sys_save(uint8_t, CmdType t, const char*, char *r, size_t s) {
-    if (t != CMD_TYPE_EXEC && t != CMD_TYPE_GET) return -1;
+    if (t == CMD_TYPE_GET) return ffb_save_status(r, (int)s);
+    if (t != CMD_TYPE_EXEC) return -1;
     int ok = ffb_save_flash();
     strncpy(r, ok ? "OK" : "FAIL", s);
     return ok ? 0 : -1;
@@ -198,20 +203,22 @@ static int h_sys_savestat(uint8_t, CmdType t, const char*, char *r, size_t s) {
 // Reporta sucesso/falha no nível baixo da EEPROM emulada. Se isso falhar,
 // problema está na page formatting / write/read do EE — não no save lógico.
 extern "C" int ffb_eetest(uint16_t want, uint16_t *got_out);
+extern "C" int ffb_eetest_status(char *r, int s);
 static int h_sys_eetest(uint8_t, CmdType t, const char*, char *r, size_t s) {
-    if (t != CMD_TYPE_EXEC && t != CMD_TYPE_GET) return -1;
+    if (t == CMD_TYPE_GET) return ffb_eetest_status(r, (int)s);
+    if (t != CMD_TYPE_EXEC) return -1;
     uint16_t got = 0;
     int ok = ffb_eetest(0xABCD, &got);
+    if (ok < 0) return -1;
     snprintf(r, s, "%s want=0xABCD got=0x%04X", ok ? "PASS" : "FAIL", (unsigned)got);
     return 0;
 }
 
 // sys.eedump — diagnóstico bruto das pages e return codes EE
-extern "C" void ffb_eedump(char *buf, int bufsize);
+extern "C" int ffb_eedump(char *buf, int bufsize);
 static int h_sys_eedump(uint8_t, CmdType t, const char*, char *r, size_t s) {
     if (t != CMD_TYPE_GET) return -1;
-    ffb_eedump(r, (int)s);
-    return 0;
+    return ffb_eedump(r, (int)s);
 }
 
 // Phase 4.x — sys.vbusdiv: divisor de tensão pra leitura de VBUS.
@@ -283,14 +290,37 @@ static int h_axis_osccount(uint8_t, CmdType t, const char*, char *r, size_t s) {
     return 0;
 }
 
-// sys.eeformat! — escape hatch que força format completo do EE com clear de
-// error flags entre cada operação. Usar quando bootRC != 0 e sys.save! continua
-// falhando (caso típico: flash com flags PGAERR/PGSERR latched de operação
-// anterior, ou pages com 0x00 stuck do .bin antigo que não foi gap-fillado).
-extern "C" void ffb_eeformat(char *buf, int bufsize);
-static int h_sys_eeformat(uint8_t, CmdType t, const char*, char *r, size_t s) {
-    if (t != CMD_TYPE_EXEC && t != CMD_TYPE_GET) return -1;
-    ffb_eeformat(r, (int)s);
+// Recovery destrutiva em duas etapas: sys.eeformat=ERASE arma por 30 s;
+// somente sys.eeformat! executa depois de validar idle/FlashGuard.
+extern "C" int ffb_eeformat(char *buf, int bufsize);
+extern "C" int ffb_eeformat_status(char *buf, int bufsize);
+static eeprom_recovery_auth_t s_eeformat_auth{};
+static int h_sys_eeformat(uint8_t, CmdType t, const char *v, char *r, size_t s) {
+    if (t == CMD_TYPE_GET) return ffb_eeformat_status(r, (int)s);
+
+    eeprom_recovery_command_t action = EEPROM_RECOVERY_EXEC;
+    if (t == CMD_TYPE_SET) action = EEPROM_RECOVERY_SET;
+    else if (t != CMD_TYPE_EXEC) return -1;
+
+    eeprom_recovery_decision_t decision;
+    CRITICAL_SECTION() {
+        decision = eeprom_recovery_authorize(&s_eeformat_auth, action, v,
+                                              HAL_GetTick());
+    }
+    if (decision == EEPROM_RECOVERY_ARMED) {
+        snprintf(r, s, "confirmation armed for 30s; send sys.eeformat!");
+        return 0;
+    }
+    if (decision != EEPROM_RECOVERY_EXECUTE) {
+        snprintf(r, s, "refused; send sys.eeformat=ERASE then sys.eeformat!");
+        return -1;
+    }
+    return ffb_eeformat(r, (int)s);
+}
+
+static int h_safe_status(uint8_t, CmdType t, const char*, char *r, size_t s) {
+    if (t != CMD_TYPE_GET) return -1;
+    odrive_bridge_flash_status(r, s);
     return 0;
 }
 
@@ -300,6 +330,7 @@ static int h_sys_eeformat(uint8_t, CmdType t, const char*, char *r, size_t s) {
 // eixo 0-3), invert (0/1), amin/amax (0-4095, só axis), cur (read-only).
 extern "C" {
 #include "gpio_inputs.h"
+#include "t300_buttons.h"
 }
 
 static int h_gpio_mode(uint8_t inst, CmdType t, const char *v, char *r, size_t s) {
@@ -308,7 +339,7 @@ static int h_gpio_mode(uint8_t inst, CmdType t, const char *v, char *r, size_t s
         return 0;
     } else if (t == CMD_TYPE_SET) {
         long val = parse_long(v, -1);
-        if (val < 0 || val > GPIO_INPUT_ZEROWHEEL) return -1;
+        if (val < 0 || val > GPIO_INPUT_HEF4021) return -1;
         if (gpio_inputs_set_mode(inst, (uint8_t)val) != 0) return -1;
         snprintf(r, s, "%ld", val);
         return 0;
@@ -379,6 +410,64 @@ extern "C" uint16_t gpio_inputs_get_filt(uint8_t inst);
 static int h_gpio_filt(uint8_t inst, CmdType t, const char*, char *r, size_t s) {
     if (t != CMD_TYPE_GET) return -1;
     snprintf(r, s, "%u", (unsigned)gpio_inputs_get_filt(inst));
+    return 0;
+}
+
+static int h_t300_enabled(uint8_t, CmdType t, const char *v, char *r, size_t s) {
+    if (t == CMD_TYPE_SET) {
+        long value = parse_long(v, -1);
+        if (value < 0 || value > 1 || !t300_buttons_set_enabled(value != 0)) return -1;
+    } else if (t != CMD_TYPE_GET) return -1;
+    snprintf(r, s, "%u", t300_buttons_is_enabled() ? 1U : 0U);
+    return 0;
+}
+
+static int h_t300_mask(uint8_t, CmdType t, const char *v, char *r, size_t s) {
+    if (t == CMD_TYPE_SET) {
+        if (!v || !*v) return -1;
+        char *end = nullptr;
+        unsigned long value = strtoul(v, &end, 0);
+        if (end == v || *end != '\0' || value > T300_BUTTON_MASK) return -1;
+        t300_buttons_set_mask((uint32_t)value);
+    } else if (t != CMD_TYPE_GET) return -1;
+    snprintf(r, s, "%06lX", (unsigned long)t300_buttons_get_mask());
+    return 0;
+}
+
+static int h_t300_raw(uint8_t, CmdType t, const char*, char *r, size_t s) {
+    if (t != CMD_TYPE_GET) return -1;
+    snprintf(r, s, "%06lX", (unsigned long)t300_buttons_get_raw_frame());
+    return 0;
+}
+
+static int h_t300_state(uint8_t, CmdType t, const char*, char *r, size_t s) {
+    if (t != CMD_TYPE_GET) return -1;
+    snprintf(r, s, "%06lX", (unsigned long)t300_buttons_get_state());
+    return 0;
+}
+
+static int h_t300_stats(uint8_t, CmdType t, const char*, char *r, size_t s) {
+    if (t != CMD_TYPE_GET) return -1;
+    snprintf(r, s, "ok=%lu err=%lu busy=%lu valid=%u age=%lu reading=%u",
+             (unsigned long)t300_buttons_get_success_count(),
+             (unsigned long)t300_buttons_get_error_count(),
+             (unsigned long)t300_buttons_get_contention_count(),
+             t300_buttons_has_sample() ? 1U : 0U,
+             (unsigned long)t300_buttons_get_sample_age_ms(),
+             t300_buttons_is_reading() ? 1U : 0U);
+    return 0;
+}
+
+static int h_t300_snapshot(uint8_t, CmdType t, const char*, char *r, size_t s) {
+    if (t != CMD_TYPE_GET) return -1;
+    t300_buttons_snapshot_t snapshot{};
+    t300_buttons_get_snapshot(&snapshot);
+    snprintf(r, s, "raw=%06lX state=%06lX valid=%u age=%lu ok=%lu err=%lu busy=%lu",
+             (unsigned long)snapshot.raw, (unsigned long)snapshot.state,
+             snapshot.has_sample ? 1U : 0U, (unsigned long)snapshot.age_ms,
+             (unsigned long)snapshot.success_count,
+             (unsigned long)snapshot.error_count,
+             (unsigned long)snapshot.contention_count);
     return 0;
 }
 
@@ -890,12 +979,13 @@ static int h_sys_ping(uint8_t, CmdType, const char*, char *r, size_t s) {
 
 // encraw! — snapshot dos contadores SPI do encoder + último raw recebido
 // pra debug do AS5047. Resposta:
-//   "ok=N pty=N ef=N xfr=N last=0xNNNN pos=NNNN"
+//   "ok=N pty=N ef=N xfr=N busy=N last=0xNNNN pos=NNNN"
 // Onde:
 //   ok    — # transações que passaram parity + EF check (pos_abs atualiza)
 //   pty   — # transações rejeitadas por parity ruim
 //   ef    — # transações com EF=1 (chip reportou erro de comm)
-//   xfr   — # transações com transfer() falhando (timeout HAL)
+//   xfr   — # falhas reais no transfer HAL (não inclui contenção)
+//   busy  — # amostras do encoder puladas porque outro cliente reservou o SPI
 //   last  — raw 16-bit recebido na última transação (qualquer resultado)
 //   pos   — pos_abs cacheado (só atualiza em transação OK)
 // Roda 2× com 1s entre as chamadas pra ver os deltas — diz EXATAMENTE
@@ -939,9 +1029,9 @@ static int h_sys_encraw(uint8_t, CmdType t, const char*, char *r, size_t s) {
     if (t != CMD_TYPE_EXEC && t != CMD_TYPE_GET) return -1;
     struct encraw_snap_t snap;
     odrive_bridge_enc_get_raw(&snap);
-    snprintf(r, s, "ok=%u pty=%u ef=%u xfr=%u last=0x%04X pos=%u",
+    snprintf(r, s, "ok=%u pty=%u ef=%u xfr=%u busy=%u last=0x%04X pos=%u",
              snap.ok_count, snap.fail_parity, snap.fail_ef,
-             snap.fail_xfer, snap.last_rx, snap.pos_abs);
+             snap.fail_xfer, snap.arbiter_skip, snap.last_rx, snap.pos_abs);
     return 0;
 }
 
@@ -1151,6 +1241,7 @@ const CmdEntry cmdtable[] = {
     { "sys",   "eetest",       h_sys_eetest },        // EEPROM low-level test
     { "sys",   "eedump",       h_sys_eedump },        // EEPROM raw status
     { "sys",   "eeformat",     h_sys_eeformat },      // EEPROM force format (escape hatch)
+    { "safe",  "status",       h_safe_status },       // Runtime flash guard state
     { "sys",   "vbusdiv",      h_sys_vbusdiv },       // VBUS voltage divider (1-50)
     { "sys",   "ffr",          h_sys_ffr },           // R*I feedforward do setpoint (0/1)
     { "sys",   "bemfhz",       h_sys_bemfhz },        // bEMF FF filtrado, cutoff Hz (0 = off)
@@ -1163,6 +1254,12 @@ const CmdEntry cmdtable[] = {
     { "gpio",  "amax",         h_gpio_amax },         // 0-4095 (só axis)
     { "gpio",  "cur",          h_gpio_cur },          // raw atual (debug/UI)
     { "gpio",  "filt",         h_gpio_filt },         // último valor filtrado (debug/UI)
+    { "t300",  "enabled",      h_t300_enabled },
+    { "t300",  "mask",         h_t300_mask },
+    { "t300",  "raw",          h_t300_raw },
+    { "t300",  "state",        h_t300_state },
+    { "t300",  "stats",        h_t300_stats },
+    { "t300",  "snapshot",     h_t300_snapshot },
     { "sys",   "reboot",       h_sys_reboot },        // reset chip
     { "sys",   "uptime",       h_sys_uptime },
     { "sys",   "ping",         h_sys_ping },

@@ -1315,6 +1315,7 @@
     background: var(--bg-card-2); color: var(--fg-muted);
     border: 1px solid var(--border);
   }
+  .gpio-card.hef-wide { grid-column: 1 / -1; }
   .gpio-card.active .badge {
     color: var(--ok);
     border-color: rgba(16,185,129,.4);
@@ -2512,6 +2513,26 @@ const I18N = {
     'inputs.mode_axis':   'Eixo',
     'inputs.mode_thermistor': 'Termistor (NTC)',
     'inputs.mode_zerowheel':  'Zero Wheel',
+    'inputs.mode_hef4021':    '3 × HEF4021BT (24 bits)',
+    'inputs.badge_hef4021':   '● HEF4021BT',
+    'inputs.hef_title':       'HEF4021BT — 24 entradas de botão',
+    'inputs.hef_enable':      'Ativar leitura (aprox. 200 Hz)',
+    'inputs.hef_apply':       'Aplicar máscara na RAM',
+    'inputs.hef_save':        'Salvar na EEPROM',
+    'inputs.hef_raw':         'Quadro bruto de 24 bits',
+    'inputs.hef_state':       'Estado lógico filtrado',
+    'inputs.hef_warning':     'O MISO compartilhado só é lido com CSn do encoder desativado. O resistor série de 1 kΩ limita a corrente em caso de conflito, mas não isola as saídas.',
+    'inputs.hef_status':      'Os valores HEF ainda não foram lidos.',
+    'inputs.hef_unavailable': 'Comandos HEF indisponíveis ou sem resposta.',
+    'inputs.hef_loaded':      'Máscara carregada; leitura {state}.',
+    'inputs.hef_enabled':     'ativada',
+    'inputs.hef_disabled':    'desativada',
+    'inputs.hef_enable_error':'O firmware rejeitou a configuração da leitura.',
+    'inputs.hef_mask_error':  'O firmware rejeitou a máscara; os valores foram recarregados.',
+    'inputs.hef_applied':     'Máscara aplicada na RAM. Use Salvar para persistir.',
+    'inputs.hef_saved':       'Configuração salva na EEPROM.',
+    'inputs.hef_save_error':  'Falha ao salvar; pare o motor e tente novamente.',
+    'inputs.hef_mode_error':  'O firmware rejeitou o modo 4 no GPIO 6.',
     'inputs.button_idx':  'Botão #',
     'inputs.axis_idx':    'Eixo',
     'inputs.invert':      'Inverter',
@@ -3615,6 +3636,26 @@ const I18N = {
     'inputs.mode_axis':   'Axis',
     'inputs.mode_thermistor': 'Thermistor (NTC)',
     'inputs.mode_zerowheel':  'Zero Wheel',
+    'inputs.mode_hef4021':    '3 × HEF4021BT (24 bits)',
+    'inputs.badge_hef4021':   '● HEF4021BT',
+    'inputs.hef_title':       'HEF4021BT — 24 button inputs',
+    'inputs.hef_enable':      'Enable polling (about 200 Hz)',
+    'inputs.hef_apply':       'Apply mask to RAM',
+    'inputs.hef_save':        'Save to EEPROM',
+    'inputs.hef_raw':         'Raw 24-bit frame',
+    'inputs.hef_state':       'Filtered logical state',
+    'inputs.hef_warning':     'Shared MISO is read only while encoder CSn is inactive. The 1 kΩ series resistor limits conflict current; it does not isolate the two outputs.',
+    'inputs.hef_status':      'HEF values have not been read yet.',
+    'inputs.hef_unavailable': 'HEF commands unavailable or no reply.',
+    'inputs.hef_loaded':      'Mask loaded; polling {state}.',
+    'inputs.hef_enabled':     'enabled',
+    'inputs.hef_disabled':    'disabled',
+    'inputs.hef_enable_error':'Firmware rejected the polling setting.',
+    'inputs.hef_mask_error':  'Firmware rejected the mask; values reloaded.',
+    'inputs.hef_applied':     'Mask applied in RAM. Use Save to persist it.',
+    'inputs.hef_saved':       'Configuration saved to EEPROM.',
+    'inputs.hef_save_error':  'Save failed; stop the motor and retry.',
+    'inputs.hef_mode_error':  'Firmware rejected GPIO 6 mode 4.',
     'inputs.button_idx':  'Button #',
     'inputs.axis_idx':    'Axis',
     'inputs.invert':      'Invert',
@@ -5531,7 +5572,7 @@ function buildCommandList() {
   offb('sys.savestat?',  'Diagnóstico do último save');
   offb('sys.eetest!',    'Teste low-level EEPROM');
   offb('sys.eedump?',    'Dump raw EEPROM');
-  offb('sys.eeformat!',  '⚠ Force format EEPROM (escape hatch)');
+  offb('sys.eeformat?',  'EEPROM status; explicit recovery uses sys.eeformat=ERASE then sys.eeformat!');
   offb('sys.vbusdiv',    'VBUS voltage divider (1-50, default 19 MKS)');
   offb('sys.ffr',        'R*I feedforward do setpoint (0/1)');
   offb('sys.bemfhz',     'bEMF feedforward filtrado — cutoff Hz (0 = off)');
@@ -5910,6 +5951,34 @@ function buildInputsHTML() {
     const thermistorOption = hasAdc
       ? '<option value="3" data-i18n="inputs.mode_thermistor">Thermistor (NTC)</option>'
       : '';
+    const hefOption = i === 6
+      ? '<option value="5" data-i18n="inputs.mode_hef4021">3 × HEF4021BT (24 bits)</option>'
+      : '';
+    const hefPanel = i === 6 ? `
+      <div class="row" data-show-when="hef4021" data-display="flex"
+           style="display:none;flex-direction:column;align-items:stretch;gap:8px;background:rgba(59,130,246,.08);padding:12px;border-radius:6px;border:1px solid rgba(59,130,246,.3)">
+        <b data-i18n="inputs.hef_title">HEF4021BT — 24 button inputs</b>
+        <label style="display:flex;align-items:center;gap:8px;cursor:pointer">
+          <input type="checkbox" id="gpio6-hef-enable" data-hef-enable>
+          <span data-i18n="inputs.hef_enable">Enable polling (about 200 Hz)</span>
+        </label>
+        <div style="font-size:12px;line-height:1.4;color:var(--warn)" data-i18n="inputs.hef_warning">
+          Shared MISO is read only while encoder CSn is inactive. The 1 kΩ resistor limits conflict current; it does not isolate the outputs.
+        </div>
+        <div style="display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:4px 10px">
+          ${Array.from({ length: 24 }, (_, bit) => '<label style="display:flex;align-items:center;gap:5px;font-size:12px;white-space:nowrap"><input type="checkbox" data-hef-bit="' + bit + '"><span>Bit ' + String(bit).padStart(2, '0') + ' / HID ' + String(bit + 9).padStart(2, '0') + '</span><i id="gpio6-hef-live-' + bit + '" style="font-style:normal;color:var(--fg-dim)">●</i></label>').join('')}
+        </div>
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+          <button type="button" id="gpio6-hef-apply" data-i18n="inputs.hef_apply">Apply mask to RAM</button>
+          <button type="button" id="gpio6-hef-save" data-i18n="inputs.hef_save">Save to EEPROM</button>
+          <span id="gpio6-hef-status" style="font-size:12px;color:var(--fg-muted)" data-i18n="inputs.hef_status">HEF values have not been read yet.</span>
+          <span id="gpio6-hef-health" style="font-size:11px;color:var(--fg-dim)">No complete frame received yet.</span>
+        </div>
+        <div style="display:flex;gap:18px;flex-wrap:wrap;font-family:var(--font-mono);font-size:12px">
+          <span><span data-i18n="inputs.hef_raw">Raw 24-bit frame</span>: <b id="gpio6-hef-raw">—</b></span>
+          <span><span data-i18n="inputs.hef_state">Filtered logical state</span>: <b id="gpio6-hef-state">—</b></span>
+        </div>
+      </div>` : '';
     return `
     <div class="gpio-card" id="gpio-card-${i}">
       <h4>
@@ -5925,6 +5994,7 @@ function buildInputsHTML() {
           ${axisOption}
           ${thermistorOption}
           <option value="4" data-i18n="inputs.mode_zerowheel">Zero Wheel</option>
+          ${hefOption}
         </select>
       </div>
       <div class="row" data-show-when="thermistor" style="background:rgba(245,158,11,.08);padding:8px 10px;border-radius:6px;border:1px solid rgba(245,158,11,.3)">
@@ -5942,6 +6012,7 @@ function buildInputsHTML() {
           🎯 <b>Zero Wheel</b> — pressionar o botão neste GPIO captura a posição atual como novo centro (igual ao botão Zero do tool). NÃO persiste automaticamente: clique Salvar pra gravar em flash.
         </span>
       </div>
+      ${hefPanel}
       <div class="row" data-show-when="button">
         <label data-i18n="inputs.button_idx">Button #</label>
         <input type="number" min="0" max="63" data-gpio="${i}" data-field="idx-button">
@@ -6055,16 +6126,18 @@ function wireInputsTab() {
   // Modes (UI):
   //   0=Off, 1=Button, 2=Axis (ADC only),
   //   3=Thermistor (UI-only, mapped to motor_thermistor),
-  //   4=Zero Wheel (firmware mode 3, edge-detect trigger → ffb_axis_zeroenc).
+  //   4=Zero Wheel (firmware mode 3), 5=HEF4021BT (GPIO 6, firmware mode 4).
   const refreshVisibility = (cardEl, mode) => {
     cardEl.classList.toggle('active', mode !== '0');
+    cardEl.classList.toggle('hef-wide', cardEl.id === 'gpio-card-6' && mode === '5');
     cardEl.querySelectorAll('[data-show-when]').forEach(el => {
       const want = el.dataset.showWhen;
       const show = (want === 'button'     && mode === '1')
                 || (want === 'axis'       && mode === '2')
                 || (want === 'thermistor' && mode === '3')
-                || (want === 'zerowheel'  && mode === '4');
-      el.style.display = show ? '' : 'none';
+                || (want === 'zerowheel'  && mode === '4')
+                || (want === 'hef4021'    && mode === '5');
+      el.style.display = show ? (el.dataset.display || '') : 'none';
     });
     // Badge no header do card
     const badge = cardEl.querySelector('.badge');
@@ -6073,6 +6146,7 @@ function wireInputsTab() {
                 : mode === '2' ? 'inputs.badge_axis'
                 : mode === '3' ? 'inputs.badge_thermistor'
                 : mode === '4' ? 'inputs.badge_zerowheel'
+                : mode === '5' ? 'inputs.badge_hef4021'
                 : 'inputs.badge_off';
       badge.dataset.i18n = key;
       badge.textContent = t(key);
@@ -6105,6 +6179,56 @@ function wireInputsTab() {
   const sendOffb = async (cmd, isExec) => {
     if (!writer) return null;
     return await sendCmd(cmd, !isExec).catch(() => null);
+  };
+
+  const offbValue = reply => {
+    const match = reply ? reply.match(/\|([^\]]*)\]$/) : null;
+    return match ? match[1].trim() : null;
+  };
+  const parseHefHex = value => {
+    if (value === null || !/^(?:0x)?[0-9a-f]{1,6}$/i.test(value)) return null;
+    return parseInt(value.replace(/^0x/i, ''), 16) & 0x00FFFFFF;
+  };
+  const renderHefValues = (raw, state) => {
+    const rawEl = document.getElementById('gpio6-hef-raw');
+    const stateEl = document.getElementById('gpio6-hef-state');
+    if (rawEl && raw !== null) rawEl.textContent = raw.toString(16).toUpperCase().padStart(6, '0');
+    if (stateEl && state !== null) stateEl.textContent = state.toString(16).toUpperCase().padStart(6, '0');
+    if (state !== null) {
+      for (let bit = 0; bit < 24; bit++) {
+        const dot = document.getElementById('gpio6-hef-live-' + bit);
+        if (dot) {
+          const active = (state & (1 << bit)) !== 0;
+          dot.style.color = active ? 'var(--ok)' : 'var(--fg-dim)';
+          dot.title = active ? 'Active' : 'Inactive';
+        }
+      }
+    }
+  };
+  const reloadHef = async () => {
+    if (!writer) return;
+    const maskReply = await sendOffb('t300.mask?', false);
+    const enabledReply = await sendOffb('t300.enabled?', false);
+    const mask = parseHefHex(offbValue(maskReply));
+    const enabled = offbValue(enabledReply);
+    const status = document.getElementById('gpio6-hef-status');
+    const enable = document.getElementById('gpio6-hef-enable');
+    const mode = document.querySelector('#gpio-card-6 [data-field="mode"]')?.value;
+    if (mask !== null) {
+      document.querySelectorAll('#gpio6-hef-mask [data-hef-bit]').forEach(box => {
+        box.checked = (mask & (1 << Number(box.dataset.hefBit))) !== 0;
+      });
+    }
+    if (enable && (enabled === '0' || enabled === '1')) enable.checked = enabled === '1';
+    if (enable) enable.disabled = mode !== '5';
+    document.querySelectorAll('#gpio6-hef-mask [data-hef-bit]').forEach(box => { box.disabled = mode !== '5'; });
+    const apply = document.getElementById('gpio6-hef-apply');
+    const save = document.getElementById('gpio6-hef-save');
+    if (apply) apply.disabled = mode !== '5';
+    if (save) save.disabled = mode !== '5';
+    if (status) status.textContent = mask === null || (enabled !== '0' && enabled !== '1')
+      ? t('inputs.hef_unavailable')
+      : t('inputs.hef_loaded').replace('{state}', t(enabled === '1' ? 'inputs.hef_enabled' : 'inputs.hef_disabled'));
   };
 
   const reload = async () => {
@@ -6149,6 +6273,7 @@ function wireInputsTab() {
       //   motor_thermistor flagged -> UI 3 (Thermistor, overrides above)
       let effectiveMode = mv;
       if (mv === '3') effectiveMode = '4';   // firmware ZEROWHEEL -> UI 4
+      if (mv === '4' && i === 6) effectiveMode = '5'; // firmware HEF4021BT -> UI 5
       if (thermistorGpio === i && INPUTS_GPIO_CAPS[i] && INPUTS_GPIO_CAPS[i].adc) {
         effectiveMode = '3';                  // thermistor override (UI-only)
       }
@@ -6169,6 +6294,7 @@ function wireInputsTab() {
       if (amv !== null) card.querySelector('[data-field="amin"]').value = amv;
       if (axv !== null) card.querySelector('[data-field="amax"]').value = axv;
     }
+    await reloadHef();
   };
 
   // Helper: ativa/desativa motor_thermistor pra um GPIO específico.
@@ -6213,8 +6339,45 @@ function wireInputsTab() {
       toast(t('toast.connect_first'), 'err');
       return;
     }
-    await sendOffb('gpio.' + gpio + '.' + field + '=' + value, false);
+    return await sendOffb('gpio.' + gpio + '.' + field + '=' + value, false);
   };
+
+  const hefEnable = document.getElementById('gpio6-hef-enable');
+  if (hefEnable) hefEnable.addEventListener('change', async () => {
+    if (!writer) { hefEnable.checked = false; toast(t('toast.connect_first'), 'err'); return; }
+    const reply = await sendOffb('t300.enabled=' + (hefEnable.checked ? '1' : '0'), false);
+    const value = offbValue(reply);
+    if (value !== (hefEnable.checked ? '1' : '0')) {
+      if (hefEnable.checked) hefEnable.checked = false;
+      const status = document.getElementById('gpio6-hef-status');
+      if (status) status.textContent = t('inputs.hef_enable_error');
+    }
+  });
+  const hefApply = document.getElementById('gpio6-hef-apply');
+  if (hefApply) hefApply.addEventListener('click', async () => {
+    if (!writer) { toast(t('toast.connect_first'), 'err'); return; }
+    let mask = 0;
+    document.querySelectorAll('#gpio6-hef-mask [data-hef-bit]').forEach(box => {
+      if (box.checked) mask |= (1 << Number(box.dataset.hefBit));
+    });
+    const reply = await sendOffb('t300.mask=0x' + mask.toString(16).padStart(6, '0'), false);
+    if (parseHefHex(offbValue(reply)) !== mask) {
+      await reloadHef();
+      const status = document.getElementById('gpio6-hef-status');
+      if (status) status.textContent = t('inputs.hef_mask_error');
+      return;
+    }
+    const status = document.getElementById('gpio6-hef-status');
+    if (status) status.textContent = t('inputs.hef_applied');
+  });
+  const hefSave = document.getElementById('gpio6-hef-save');
+  if (hefSave) hefSave.addEventListener('click', async () => {
+    if (!writer) { toast(t('toast.connect_first'), 'err'); return; }
+    const reply = await sendOffb('sys.save!', false);
+    const status = document.getElementById('gpio6-hef-status');
+    if (status) status.textContent = /\|OK\]$/.test(reply || '')
+      ? t('inputs.hef_saved') : t('inputs.hef_save_error');
+  });
 
   // Listeners por card
   INPUTS_GPIOS.forEach(i => {
@@ -6242,6 +6405,7 @@ function wireInputsTab() {
       const uiToFw = (uiMode) => {
         if (uiMode === '3') return '0';   // thermistor UI → firmware disabled
         if (uiMode === '4') return '3';   // zero wheel UI 4 → firmware 3
+        if (uiMode === '5') return '4';   // HEF4021BT UI 5 → firmware mode 4
         return uiMode;                    // 0/1/2 direto
       };
 
@@ -6264,7 +6428,16 @@ function wireInputsTab() {
       if (oldMode === '3') {
         await setThermistor(i, false);
       }
-      await sendSet(i, 'mode', uiToFw(newMode));
+      const reply = await sendSet(i, 'mode', uiToFw(newMode));
+      if (newMode === '5' && offbValue(reply) !== '4') {
+        modeSel.value = oldMode;
+        modeSel.dataset.lastMode = oldMode;
+        refreshVisibility(card, oldMode);
+        const status = document.getElementById('gpio6-hef-status');
+        if (status) status.textContent = t('inputs.hef_mode_error');
+        return;
+      }
+      if (i === 6 && (newMode === '5' || oldMode === '5')) await reloadHef();
     });
     idxBtn.addEventListener('change', () => sendSet(i, 'idx', idxBtn.value));
     idxAxis.addEventListener('change', () => sendSet(i, 'idx', idxAxis.value));
@@ -6336,6 +6509,28 @@ function wireInputsTab() {
       const mode = card.querySelector('[data-field="mode"]').value;
       const valEl    = document.getElementById('gpio-val-' + i);
       const valBtnEl = document.getElementById('gpio-val-btn-' + i);
+      if (mode === '5') {
+        const snapshotReply = await sendOffb('t300.snapshot?', false);
+        const snapshot = offbValue(snapshotReply) || '';
+        const field = name => {
+          const match = snapshot.match(new RegExp('(?:^|\\s)' + name + '=([^\\s]+)'));
+          return match ? match[1] : null;
+        };
+        const valid = field('valid') === '1';
+        const health = document.getElementById('gpio6-hef-health');
+        if (health) health.textContent = valid
+          ? 'Complete frame seen; physical chain presence is not verified. Age: ' + (field('age') || 'unknown') + ' ms; busy=' + (field('busy') || '?') + ' err=' + (field('err') || '?')
+          : 'No complete frame received yet.';
+        if (valid) {
+          renderHefValues(parseHefHex(field('raw')), parseHefHex(field('state')));
+        } else {
+          const rawEl = document.getElementById('gpio6-hef-raw');
+          const stateEl = document.getElementById('gpio6-hef-state');
+          if (rawEl) rawEl.textContent = '—';
+          if (stateEl) stateEl.textContent = '—';
+        }
+        continue;
+      }
       if (mode === '0') {
         if (valEl)    valEl.textContent = '—';
         if (valBtnEl) valBtnEl.textContent = '—';
@@ -7968,7 +8163,7 @@ function wireSetupTab() {
     document.getElementById('btn-connect')?.click();
   });
 
-  // ---- Step 3: erase config (sys.eeformat! pra OFFB FFB params + 'se' pra
+  // ---- Step 3: erase config (explicitly authorize EEPROM format + 'se' pra
   // ODrive NVM) + auto-reconnect após reboot
   document.getElementById('btn-setup-erase')?.addEventListener('click', async () => {
     if (!writer) { toast(t('toast.connect_first_board'), 'err'); return; }
@@ -7978,19 +8173,24 @@ function wireSetupTab() {
     btn.disabled = true;
     btn.textContent = '⏳ ' + t('setup.toast_erasing');
     toast(t('setup.toast_erasing'), 'warn');
-    // 1. Format EEPROM OFFB (axis.*, fx.*, gpio.*, sys.vbusdiv)
-    await sendCmd('sys.eeformat!', false);
-    await new Promise(r => setTimeout(r, 300));
-    // 2. Erase ODrive (`se`) + reboot + auto-reconnect
-    await sendCmdAndAutoReconnect('se', 'Erase', /*readBack=*/true, (state) => {
-      if (state === 'rebooting')    btn.textContent = '⏳ ' + t('save.rebooting');
-      if (state === 'reconnecting') btn.textContent = '⏳ ' + t('save.reconnecting');
-      if (state === 'reading')      btn.textContent = '⏳ ' + t('save.reading_back');
-    });
-    btn.textContent = orig;
-    btn.disabled = false;
-    if (port) toast(t('setup.toast_erased_reconnected'), 'ok');
-    else toast(t('setup.toast_erased_no_reconnect'), 'warn');
+    try {
+      // 1. Format EEPROM OFFB only after firmware confirms the two-step recovery.
+      await formatOffbEEPROM();
+      // 2. Erase ODrive (`se`) + reboot + auto-reconnect
+      await sendCmdAndAutoReconnect('se', 'Erase', /*readBack=*/true, (state) => {
+        if (state === 'rebooting')    btn.textContent = '⏳ ' + t('save.rebooting');
+        if (state === 'reconnecting') btn.textContent = '⏳ ' + t('save.reconnecting');
+        if (state === 'reading')      btn.textContent = '⏳ ' + t('save.reading_back');
+      });
+      if (port) toast(t('setup.toast_erased_reconnected'), 'ok');
+      else toast(t('setup.toast_erased_no_reconnect'), 'warn');
+    } catch (e) {
+      logLine('EEPROM / erase erro: ' + e.message, 'err');
+      toast('EEPROM format failed; ODrive erase was not sent.', 'err');
+    } finally {
+      btn.textContent = orig;
+      btn.disabled = false;
+    }
   });
 
   // ---- Step 4: aplica power/brake direto no device (NÃO marca dirty,
@@ -20900,6 +21100,21 @@ async function saveAll() {
   }
 }
 document.getElementById('btn-save').onclick = saveAll;
+async function formatOffbEEPROM() {
+  const payload = line => {
+    const match = line ? line.match(/\|([^\]]*)\]$/) : null;
+    return match ? match[1].trim() : null;
+  };
+  const armed = payload(await sendCmd('sys.eeformat=ERASE', true));
+  if (armed !== 'confirmation armed for 30s; send sys.eeformat!') {
+    throw new Error('EEPROM format authorization failed: ' + (armed || 'no reply'));
+  }
+  const result = payload(await sendCmd('sys.eeformat!', true));
+  if (result !== 'formatRC=0 cookieWriteRC=0 cookieReadRC=0 cookie=0004 ready=0 reboot required') {
+    throw new Error('EEPROM format failed: ' + (result || 'no reply'));
+  }
+  return result;
+}
 // Erase global — apaga NVM + reboot + auto-reconnect + readAll (refresh visual
 // pra mostrar os defaults que foram restaurados). Mesma sequência usada no
 // passo 3 do wizard.
@@ -20913,8 +21128,7 @@ document.getElementById('btn-erase').onclick = async () => {
     // 1. Format do EEPROM OFFB (FFB params, GPIOs, vbus_divider, etc).
     //    Sem isso, `se` só apaga config do ODrive — os campos `axis.*`,
     //    `fx.*`, `gpio.*`, `sys.vbusdiv` persistem com valores antigos.
-    await sendCmd('sys.eeformat!', false);
-    await new Promise(r => setTimeout(r, 300));
+    await formatOffbEEPROM();
     // 2. Erase do ODrive (`se`) + reboot + auto-reconnect + readAll
     await sendCmdAndAutoReconnect('se', 'Erase', /*readBack=*/true, (state) => {
       if (state === 'rebooting')    btn.textContent = '⏳ ' + t('save.rebooting');
@@ -21412,6 +21626,7 @@ wireSetupTab();
         <div style="display:flex;justify-content:space-between"><span style="color:var(--muted)">ok</span><span id="enc-diag-er-ok"   style="color:#66bb6a;font-weight:600">—</span></div>
         <div style="display:flex;justify-content:space-between"><span style="color:var(--muted)">parity</span><span id="enc-diag-er-pty" style="color:var(--fg)">—</span></div>
         <div style="display:flex;justify-content:space-between"><span style="color:var(--muted)">xfer</span><span id="enc-diag-er-xfr" style="color:var(--fg)">—</span></div>
+        <div style="display:flex;justify-content:space-between"><span style="color:var(--muted)">bus busy</span><span id="enc-diag-er-busy" style="color:var(--fg)">—</span></div>
         <div style="display:flex;justify-content:space-between"><span style="color:var(--muted)">last_rx</span><span id="enc-diag-er-last" style="color:#ffd54f;font-weight:600">—</span></div>
       </div>
     </div>
@@ -21653,6 +21868,7 @@ wireSetupTab();
       $('enc-diag-er-ok'  ).textContent = er.ok;
       $('enc-diag-er-pty' ).textContent = er.pty;
       $('enc-diag-er-xfr' ).textContent = er.xfr;
+      $('enc-diag-er-busy').textContent = er.busy || '0';
       $('enc-diag-er-last').textContent = er.last;
       // Cor de fail: vermelho se algum > 0
       const ptyN = parseInt(er.pty || '0', 10);

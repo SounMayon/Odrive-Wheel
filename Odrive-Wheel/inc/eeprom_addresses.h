@@ -21,6 +21,9 @@
 //            default; dados antigos continuam válidos, então não reformata.
 //   0x0004 (sem bump) — adicionados ADR_AXIS1_OSC_* (NB_OF_VAR 52→57), mesmo
 //            critério (sentinel 0xFFFF = proteção desligada).
+//   0x0004 (sem bump) — máscara HEF em endereços novos e migração in-place do
+//            cookie 0x0005 do fork ADDD-Patched; os slots 0x0275/0x0276 voltam
+//            a pertencer aos knobs de motor EAGABRIEL.
 #define EE_LAYOUT_VERSION       0x0004
 
 // System / meta
@@ -28,6 +31,7 @@
 #define ADR_SW_VERSION          0x0002
 #define ADR_FLASH_VERSION       0x0003
 #define ADR_CURRENT_CONFIG      0x0004
+#define ADR_HEF_MIGRATION_STATE 0x0005
 
 // FFB effects filters / gains (EffectsCalculator)
 #define ADR_FFB_CF_FILTER       0x0100
@@ -96,6 +100,11 @@
 #define ADR_GPIO6_CFG           0x025C
 #define ADR_GPIO6_AMIN          0x025D
 #define ADR_GPIO6_AMAX          0x025E
+// Bits auxiliares do modo HEF4021BT; os bits 0..8 mantêm o significado GPIO
+// anterior (mode/index/invert), compatível com configurações já salvas.
+#define GPIO6_CFG_HEF4021_MODE       0x0200
+#define GPIO6_CFG_HEF4021_ENABLED    0x0400
+#define GPIO6_CFG_HEF4021_MASK_VALID 0x1000
 
 // Hardware (Phase 4.x): divisor de tensão pro VBUS sense.
 // Default 19 (MKS XDrive Mini). ODrive v3.6 oficial = 11. Range válido 1-50.
@@ -116,6 +125,17 @@
 #define ADR_AXIS_EQ_CHASSIS     0x0273
 #define ADR_AXIS_EQ_ROAD        0x0274
 
+// Máscara persistente dos 24 botões HEF4021BT. 0x0275/0x0276 permanecem
+// reservados aos parâmetros de motor EAGABRIEL.
+#define ADR_T300_MASK_LO        0x0277
+#define ADR_T300_MASK_HI        0x0278
+#define ADR_T300_MASK_CRC_A     0x0279
+#define ADR_T300_MASK_B_LO      0x027A
+#define ADR_T300_MASK_B_HI      0x027B
+#define ADR_T300_MASK_CRC_B     0x027C
+#define ADR_T300_MASK_COMMIT0   0x027D
+#define ADR_T300_MASK_COMMIT1   0x027E
+
 // Malha de corrente — knobs FFB (ver motor.hpp / odrive_bridge.h).
 // FLAGS bitmap: bit0 = R*I feedforward do setpoint, bit1 = deadband soft.
 // BEMF_HZ_X10: cutoff do LPF do bEMF feedforward em décimos de Hz; 0 = off.
@@ -123,10 +143,16 @@
 #define ADR_MOTOR_FF_FLAGS      0x0275
 #define ADR_MOTOR_BEMF_HZ_X10   0x0276
 
-// 57 entradas: 4 system + 7 ffb + 12 axis (10 + 2 ZEROOFS) + 5 odrive
+// Ganho global FFB salvo pelo firmware; incluído na tabela para sobreviver
+// à migration interne de page da EEPROM emulada.
+#define ADR_GLOBAL_GAIN         0x04F0
+
+// 67 entradas: +1 marcador migração, +8 entradas do armazenamento transacional
+// da máscara HEF (incluindo os 2 slots legados), +1 ganho global.
+// 57 entradas base: 4 system + 7 ffb + 12 axis (10 + 2 ZEROOFS) + 5 odrive
 //             + 15 gpio (5 pinos × 3 campos) + 1 vbus_divider + 2 axis_proc
 //             + 3 axis_eq + 2 motor_ff + 5 osc_guard
-#define NB_OF_VAR 57
+#define NB_OF_VAR 67
 extern const uint16_t VirtAddVarTab[NB_OF_VAR];
 
 #endif

@@ -118,7 +118,14 @@ C_SOURCES_LOCAL = \
   src/usb_hid_2ffb_desc.c \
   src/eeprom.c \
   src/eeprom_addresses.c \
-  src/cmdparser.c
+  src/cmdparser.c \
+  src/flash_guard.c \
+  src/hef_eeprom_migration.c \
+  src/eeprom_boot_policy.c \
+  src/eeprom_recovery_auth.c \
+  src/eeprom_format_recovery.c \
+  src/effects_flash_store.c \
+  src/hef_mask_store.c
 
 CPP_SOURCES_LOCAL = \
   src/usb_tinyusb_glue.cpp \
@@ -133,6 +140,7 @@ CPP_SOURCES_LOCAL = \
   src/UsbHidHandler.cpp \
   src/PersistentStorage.cpp \
   src/gpio_inputs.cpp \
+  src/t300_buttons.cpp \
   src/gpio_axis_proc.cpp \
   src/cthread.cpp \
   src/cmutex.cpp \

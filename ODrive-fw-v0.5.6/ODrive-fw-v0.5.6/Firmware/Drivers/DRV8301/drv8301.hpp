@@ -7,6 +7,7 @@
 #include <Drivers/gate_driver.hpp>
 #include <Drivers/STM32/stm32_spi_arbiter.hpp>
 #include <Drivers/STM32/stm32_gpio.hpp>
+#include "drv8301_spi_policy.h"
 
 
 class Drv8301 : public GateDriverBase, public OpAmpBase {
@@ -79,6 +80,12 @@ public:
     bool set_enabled(bool enabled) final { return true; }
 
     FaultType_e get_error();
+    uint32_t get_spi_contention_count() const {
+        return __atomic_load_n(&spi_contention_count_, __ATOMIC_RELAXED);
+    }
+    uint32_t get_spi_error_count() const {
+        return __atomic_load_n(&spi_error_count_, __ATOMIC_RELAXED);
+    }
 
     float get_midpoint() final {
         return 0.5f; // [V]
@@ -113,10 +120,12 @@ private:
     }
 
     /** @brief Reads data from a DRV8301 register */
-    bool read_reg(const RegName_e regName, uint16_t* data);
+    Drv8301SpiResult transfer_word(uint16_t tx, uint16_t* rx);
+    Drv8301SpiResult read_reg(const RegName_e regName, uint16_t* data);
 
     /** @brief Writes data to a DRV8301 register. There is no check if the write succeeded. */
-    bool write_reg(const RegName_e regName, const uint16_t data);
+    Drv8301SpiResult write_reg(const RegName_e regName, const uint16_t data);
+    void defer_init_after_contention();
 
     static const SPI_InitTypeDef spi_config_;
 
@@ -130,9 +139,14 @@ private:
                         //!< true then this can be considered consistent
                         //!< with the actual file on the DRV8301 chip.
 
-    // We don't put these buffers on the stack because we place the stack in
-    // a RAM section which cannot be used by DMA.
-    uint16_t tx_buf_, rx_buf_;
+    // Polled SPI transfer diagnostics. Contention is a skipped sample, not a
+    // hardware error; a hardware failure keeps the existing error sentinel.
+    volatile uint32_t spi_contention_count_ = 0U;
+    volatile uint32_t spi_error_count_ = 0U;
+    volatile uint32_t last_status1_cache_ = 0xFFFFFFFFUL;
+    volatile uint32_t last_status2_cache_ = 0xFFFFFFFFUL;
+    uint32_t retry_after_ms_ = 0U;
+    bool retry_pending_ = false;
 
     enum {
         kStateUninitialized,

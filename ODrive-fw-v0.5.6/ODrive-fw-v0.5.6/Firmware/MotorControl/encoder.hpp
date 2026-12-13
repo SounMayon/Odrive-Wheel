@@ -155,7 +155,8 @@ public:
     uint32_t abs_spi_ok_count_     = 0;  // # de transações com parity+EF OK
     uint32_t abs_spi_fail_parity_  = 0;  // # de rejeitadas por paridade ruim
     uint32_t abs_spi_fail_ef_      = 0;  // # de rejeitadas com EF=1
-    uint32_t abs_spi_fail_xfer_    = 0;  // # de transfer() retornando false
+    uint32_t abs_spi_fail_xfer_    = 0;  // # de falhas reais de transferência HAL
+    uint32_t abs_spi_arbiter_skip_ = 0;  // # de amostras ignoradas por contenção do barramento
     uint16_t abs_spi_last_rx_      = 0;  // último raw recebido (qualquer status)
 
     // AS5047 DIAAGC register (0x3FFC) snapshot pra sys.magnet!

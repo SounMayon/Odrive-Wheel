@@ -67,6 +67,7 @@ bool Drv8301::config(float requested_gain, float* actual_gain) {
     if (!regs_equal) {
         regs_ = new_config;
         state_ = kStateUninitialized;
+        retry_pending_ = false;
         enable_gpio_.write(false);
     }
 
@@ -77,12 +78,19 @@ bool Drv8301::config(float requested_gain, float* actual_gain) {
 extern "C" void odrive_drv_trace(uint8_t v);
 
 bool Drv8301::init() {
-    uint16_t val;
+    uint16_t val = 0U;
     odrive_drv_trace(0x20);  // init entry
 
     if (state_ == kStateReady) {
         odrive_drv_trace(0x21);
         return true;
+    }
+
+    // A normal HEF/encoder reservation is brief. Defer the next initialization
+    // attempt instead of repeatedly resetting the chip and sleeping 20 ms.
+    if (retry_pending_) {
+        if ((int32_t)(HAL_GetTick() - retry_after_ms_) < 0) return false;
+        retry_pending_ = false;
     }
 
     odrive_drv_trace(0x22);
@@ -101,13 +109,25 @@ bool Drv8301::init() {
     bool wrote_regs = true;
     for (int i = 0; i < 5 && wrote_regs; i++) {
         odrive_drv_trace(0x30 + i);
-        wrote_regs = write_reg(kRegNameControl1, regs_.control_register_1);
+        const Drv8301SpiResult result = write_reg(kRegNameControl1,
+                                                  regs_.control_register_1);
+        wrote_regs = result == DRV8301_SPI_SUCCESS;
         odrive_drv_trace(wrote_regs ? 0x40 + i : 0x50 + i);
+        if (result == DRV8301_SPI_CONTENDED) {
+            defer_init_after_contention();
+            return false;
+        }
     }
     if (wrote_regs) {
         odrive_drv_trace(0x36);
-        wrote_regs = write_reg(kRegNameControl2, regs_.control_register_2);
+        const Drv8301SpiResult result = write_reg(kRegNameControl2,
+                                                  regs_.control_register_2);
+        wrote_regs = result == DRV8301_SPI_SUCCESS;
         odrive_drv_trace(wrote_regs ? 0x46 : 0x56);
+        if (result == DRV8301_SPI_CONTENDED) {
+            defer_init_after_contention();
+            return false;
+        }
     }
 
     if (!wrote_regs) {
@@ -125,24 +145,45 @@ bool Drv8301::init() {
     // (v0.5.1 pula esse verify e funciona). Seguimos v0.5.1: checamos apenas
     // que a leitura SPI nao errou. Se chip nao estiver respondendo, read_reg
     // retorna false (rx_buf == 0xbeef). Caso contrario, confiamos.
-    bool is_read_regs = read_reg(kRegNameControl1, &val);
+    Drv8301SpiResult read_result = read_reg(kRegNameControl1, &val);
+    bool is_read_regs = read_result == DRV8301_SPI_SUCCESS;
     odrive_drv_trace(is_read_regs ? 0x61 : 0x71);
     // Log do valor lido pra debug (sobrescreve marker anterior com valor real)
     odrive_drv_trace((uint8_t)(val & 0xff));
     odrive_drv_trace((uint8_t)((val >> 8) & 0xff));
 
-    if (is_read_regs) is_read_regs = read_reg(kRegNameControl2, &val);
+    if (is_read_regs) {
+        read_result = read_reg(kRegNameControl2, &val);
+        is_read_regs = read_result == DRV8301_SPI_SUCCESS;
+    }
     odrive_drv_trace(is_read_regs ? 0x63 : 0x73);
     odrive_drv_trace((uint8_t)(val & 0xff));
     odrive_drv_trace((uint8_t)((val >> 8) & 0xff));
 
     if (!is_read_regs) {
+        if (read_result == DRV8301_SPI_CONTENDED) defer_init_after_contention();
         odrive_drv_trace(0x75);
         return false;
     }
     odrive_drv_trace(0x66);
 
-    if (get_error() != FaultType_NoFault) {
+    uint16_t fault1 = 0U, fault2 = 0U;
+    const Drv8301SpiResult fault1_result = read_reg(kRegNameStatus1, &fault1);
+    if (fault1_result == DRV8301_SPI_CONTENDED) {
+        defer_init_after_contention();
+        return false;
+    }
+    if (fault1_result != DRV8301_SPI_SUCCESS) return false;
+    __atomic_store_n(&last_status1_cache_, (uint32_t)fault1, __ATOMIC_RELEASE);
+    const Drv8301SpiResult fault2_result = read_reg(kRegNameStatus2, &fault2);
+    if (fault2_result == DRV8301_SPI_CONTENDED) {
+        defer_init_after_contention();
+        return false;
+    }
+    if (fault2_result != DRV8301_SPI_SUCCESS) return false;
+    __atomic_store_n(&last_status2_cache_, (uint32_t)fault2, __ATOMIC_RELEASE);
+    const uint32_t fault = (uint32_t)fault1 | ((uint32_t)(fault2 & 0x0080U) << 16U);
+    if (fault != (uint32_t)FaultType_NoFault) {
         return false;
     }
 
@@ -190,49 +231,82 @@ bool Drv8301::is_ready() {
 
 Drv8301::FaultType_e Drv8301::get_error() {
     uint16_t fault1, fault2;
+    const auto cached_error = [this]() -> FaultType_e {
+        const uint32_t status1 = __atomic_load_n(&last_status1_cache_, __ATOMIC_ACQUIRE);
+        const uint32_t status2 = __atomic_load_n(&last_status2_cache_, __ATOMIC_ACQUIRE);
+        const uint32_t fault = (status1 == 0xFFFFFFFFUL ? 0U : status1)
+            | (status2 == 0xFFFFFFFFUL ? 0U : ((status2 & 0x0080U) << 16U));
+        return (FaultType_e)fault;
+    };
 
-    if (!read_reg(kRegNameStatus1, &fault1) ||
-        !read_reg(kRegNameStatus2, &fault2)) {
-        return (FaultType_e)0xffffffff;
+    Drv8301SpiResult result = read_reg(kRegNameStatus1, &fault1);
+    if (result == DRV8301_SPI_CONTENDED) {
+        return cached_error();
     }
+    if (result != DRV8301_SPI_SUCCESS) return (FaultType_e)0xffffffff;
+    __atomic_store_n(&last_status1_cache_, (uint32_t)fault1, __ATOMIC_RELEASE);
 
-    return (FaultType_e)((uint32_t)fault1 | ((uint32_t)(fault2 & 0x0080) << 16));
+    result = read_reg(kRegNameStatus2, &fault2);
+    if (result == DRV8301_SPI_CONTENDED) {
+        return cached_error();
+    }
+    if (result != DRV8301_SPI_SUCCESS) return (FaultType_e)0xffffffff;
+    __atomic_store_n(&last_status2_cache_, (uint32_t)fault2, __ATOMIC_RELEASE);
+
+    const uint32_t fault = (uint32_t)fault1 | ((uint32_t)(fault2 & 0x0080U) << 16U);
+    return (FaultType_e)fault;
 }
 
-bool Drv8301::read_reg(const RegName_e regName, uint16_t* data) {
-    tx_buf_ = build_ctrl_word(DRV8301_CtrlMode_Read, regName, 0);
-    if (!spi_arbiter_->transfer(spi_config_, ncs_gpio_, (uint8_t *)(&tx_buf_), nullptr, 1, 100)) {
-        return false;
-    }
+Drv8301SpiResult Drv8301::transfer_word(uint16_t tx, uint16_t* rx) {
+    bool contended = false;
+    const bool ok = spi_arbiter_->transfer(
+        spi_config_, ncs_gpio_, (const uint8_t *)&tx,
+        rx ? (uint8_t *)rx : nullptr, 1, 100, &contended);
+    const Drv8301SpiResult result = drv8301_spi_classify(ok, contended);
+    if (result == DRV8301_SPI_CONTENDED)
+        __atomic_add_fetch(&spi_contention_count_, 1U, __ATOMIC_RELAXED);
+    else if (result == DRV8301_SPI_HARDWARE_ERROR)
+        __atomic_add_fetch(&spi_error_count_, 1U, __ATOMIC_RELAXED);
+    return result;
+}
+
+void Drv8301::defer_init_after_contention() {
+    state_ = kStateUninitialized;
+    retry_after_ms_ = HAL_GetTick() + 5U;
+    retry_pending_ = true;
+}
+
+Drv8301SpiResult Drv8301::read_reg(const RegName_e regName, uint16_t* data) {
+    uint16_t tx = build_ctrl_word(DRV8301_CtrlMode_Read, regName, 0);
+    Drv8301SpiResult result = transfer_word(tx, nullptr);
+    if (result != DRV8301_SPI_SUCCESS) return result;
     
     delay_us(1);
 
-    tx_buf_ = build_ctrl_word(DRV8301_CtrlMode_Read, regName, 0);
-    rx_buf_ = 0xffff;
-    if (!spi_arbiter_->transfer(spi_config_, ncs_gpio_, (uint8_t *)(&tx_buf_), (uint8_t *)(&rx_buf_), 1, 100)) {
-        return false;
-    }
+    tx = build_ctrl_word(DRV8301_CtrlMode_Read, regName, 0);
+    uint16_t rx = 0xFFFFU;
+    result = transfer_word(tx, &rx);
+    if (result != DRV8301_SPI_SUCCESS) return result;
 
     delay_us(1);
 
-    if (rx_buf_ == 0xbeef) {
-        return false;
+    if (rx == 0xBEEFU) {
+        __atomic_add_fetch(&spi_error_count_, 1U, __ATOMIC_RELAXED);
+        return DRV8301_SPI_HARDWARE_ERROR;
     }
 
     if (data) {
-        *data = rx_buf_ & 0x07FF;
+        *data = rx & 0x07FFU;
     }
-    
-    return true;
+    return DRV8301_SPI_SUCCESS;
 }
 
-bool Drv8301::write_reg(const RegName_e regName, const uint16_t data) {
+Drv8301SpiResult Drv8301::write_reg(const RegName_e regName, const uint16_t data) {
     // Do blocking write
-    tx_buf_ = build_ctrl_word(DRV8301_CtrlMode_Write, regName, data);
-    if (!spi_arbiter_->transfer(spi_config_, ncs_gpio_, (uint8_t *)(&tx_buf_), nullptr, 1, 100)) {
-        return false;
-    }
+    const uint16_t tx = build_ctrl_word(DRV8301_CtrlMode_Write, regName, data);
+    const Drv8301SpiResult result = transfer_word(tx, nullptr);
+    if (result != DRV8301_SPI_SUCCESS) return result;
     delay_us(1);
 
-    return true;
+    return DRV8301_SPI_SUCCESS;
 }

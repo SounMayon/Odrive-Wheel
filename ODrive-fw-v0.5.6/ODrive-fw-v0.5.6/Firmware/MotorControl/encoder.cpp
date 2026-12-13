@@ -293,11 +293,14 @@ void Encoder::set_circular_count(int32_t count, bool update_offset) {
 }
 
 bool Encoder::run_index_search() {
-    config_.use_index = true;
-    index_found_ = false;
-    set_idx_subscribe();
+    auto on_armed = [this]() {
+        config_.use_index = true;
+        index_found_ = false;
+        set_idx_subscribe();
+    };
 
-    bool success = axis_->run_lockin_spin(axis_->config_.calibration_lockin, false);
+    bool success = axis_->run_lockin_spin(axis_->config_.calibration_lockin,
+                                          false, {}, on_armed);
     return success;
 }
 
@@ -342,9 +345,11 @@ bool Encoder::run_hall_polarity_calibration() {
         return true;
     };
 
-    config_.hall_polarity_calibrated = false;
-    states_seen_count_.fill(0);
-    bool success = axis_->run_lockin_spin(lockin_config, false, loop_cb);
+    auto on_armed = [this]() {
+        config_.hall_polarity_calibrated = false;
+        states_seen_count_.fill(0);
+    };
+    bool success = axis_->run_lockin_spin(lockin_config, false, loop_cb, on_armed);
     sample_hall_states_ = false;
 
     if (success) {
@@ -407,10 +412,17 @@ bool Encoder::run_hall_phase_calibration() {
     // We should evaluate making thread execution synchronous with the control loops
     // at least optionally.
     // Perhaps the new loop_sync feature will give a loose timing guarantee that may be sufficient
-    calibrate_hall_phase_ = true;
-    config_.hall_edge_phcnt.fill(0.0f);
-    hall_phase_calib_seen_count_.fill(0);
-    bool success = axis_->run_lockin_spin(lockin_config, false, loop_cb);
+    auto on_armed = [this]() {
+        calibrate_hall_phase_ = true;
+        config_.hall_edge_phcnt.fill(0.0f);
+        hall_phase_calib_seen_count_.fill(0);
+    };
+    bool success = axis_->run_lockin_spin(lockin_config, false, loop_cb, on_armed);
+    // Nothing was measured when the flash guard refused the start. Keep the
+    // previously calibrated edge table rather than replacing it with defaults.
+    if (axis_->motor_.arm_refused_) {
+        return false;
+    }
     if (error_ & ERROR_ILLEGAL_HALL_STATE)
         success = false;
 
@@ -512,7 +524,9 @@ bool Encoder::run_offset_calibration() {
     }
     axis_->wait_for_control_iteration();
 
-    axis_->motor_.arm(&axis_->motor_.current_control_);
+    if (!axis_->motor_.arm(&axis_->motor_.current_control_)) {
+        return false;
+    }
 
     // go to start position of forward scan for start_lock_duration to get ready to scan
     for (size_t i = 0; i < (size_t)(start_lock_duration * 1000.0f); ++i) {
@@ -699,11 +713,22 @@ bool Encoder::abs_spi_start_transaction() {
         // dados (4 bytes). CS fica baixo a transação inteira (NSS soft), então o
         // chip emite 0x003..0x006 continuamente conforme o protocolo burst.
         size_t spi_len = (mode_ == MODE_SPI_ABS_MT6835) ? 3 : 1;
+        bool contended = false;
         bool ok = spi_arbiter_->transfer(spi_task_.config, abs_spi_cs_gpio_,
                                          (uint8_t*)abs_spi_dma_tx_,
                                          (uint8_t*)abs_spi_dma_rx_,
-                                         spi_len, /*timeout_ms=*/2);
-        abs_spi_cb(ok);
+                                         spi_len, /*timeout_ms=*/2, &contended);
+        if (contended) {
+            // Another SPI owner (e.g. low-priority HEF polling) held the bus.
+            // No encoder transaction was attempted, so reuse the last valid
+            // angle for this control tick instead of treating it as a sensor
+            // communication failure. The PLL continues interpolating normally.
+            abs_spi_arbiter_skip_++;
+            abs_spi_pos_updated_ = true;
+        } else {
+            // A HAL transfer failure remains a real encoder communication error.
+            abs_spi_cb(ok);
+        }
     }
     return true;
 }

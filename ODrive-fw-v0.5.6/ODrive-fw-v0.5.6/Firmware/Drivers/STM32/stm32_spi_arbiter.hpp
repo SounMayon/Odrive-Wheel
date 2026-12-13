@@ -76,7 +76,14 @@ public:
      * @param rx_buf: Buffer for the incoming data to be sent. Can be null unless
      *        tx_buf is null too.
      */
-    bool transfer(SPI_InitTypeDef config, Stm32Gpio ncs_gpio, const uint8_t* tx_buf, uint8_t* rx_buf, size_t length, uint32_t timeout_ms);
+    bool transfer(SPI_InitTypeDef config, Stm32Gpio ncs_gpio, const uint8_t* tx_buf, uint8_t* rx_buf, size_t length, uint32_t timeout_ms, bool* contended = nullptr);
+
+    // Load the parallel shift-register chain (active-HIGH PL) and read it
+    // while reserving the shared SPI bus against encoder and DMA transfers.
+    bool transfer_latch_high(SPI_InitTypeDef config, Stm32Gpio latch_gpio,
+                             uint8_t* rx_buf, size_t length,
+                             uint32_t latch_high_us, uint32_t timeout_ms,
+                             bool* contended = nullptr);
 
     /**
      * @brief Completion method to be called from HAL_SPI_TxCpltCallback,
@@ -86,15 +93,15 @@ public:
 
 private:
     bool start();
+    void start_async_queue();
     
     SPI_HandleTypeDef* hspi_;
     SpiTask* task_list_ = nullptr;
-    // Re-entrancy guard for the polled transfer(): a preempting caller (ISR or
-    // higher-priority thread) must not re-init the SPI peripheral over an
-    // in-flight transfer — that hangs the bus. Accessed only through
-    // __atomic_exchange_n/__atomic_store_n (see transfer()) because multiple
-    // threads share this path since the MT6835 encoder read moved to a thread.
-    volatile bool in_transfer_ = false;
+    // Shared reservation for polled, latch, and DMA transfers. Queue state and
+    // these flags are changed under CRITICAL_SECTION so a check cannot race a
+    // DMA start or another polled owner.
+    bool bus_reserved_ = false;
+    bool async_active_ = false;
 };
 
 #endif // __STM32_SPI_ARBITER_HPP

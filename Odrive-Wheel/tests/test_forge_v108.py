@@ -26,6 +26,9 @@ PRELUDE = r'''
 #include <string>
 #include <utility>
 #include <vector>
+#ifndef M_PI
+#define M_PI 3.14159265358979323846
+#endif
 #define CPPMAIN_H_
 using hid_report_type_t = int;
 constexpr int HID_REPORT_TYPE_INPUT=1, HID_REPORT_TYPE_OUTPUT=2, HID_REPORT_TYPE_FEATURE=3;
@@ -86,6 +89,7 @@ def source():
         text = (ROOT / 'src' / name).read_text(encoding='utf-8')
         text = text.replace('#include "hid_device.h"', '')
         parts.append(text)
+    parts.append((ROOT / 'src/effects_flash_store.c').read_text(encoding='utf-8'))
     axis = (ROOT / 'src/ffb_task.cpp').read_text(encoding='utf-8')
     parts.append(axis[axis.index('class ODriveLocalAxis :'):axis.index('// s_hidffb e s_axis_raw já declarados')])
     parts.append(Path(__file__).with_name('forge_v108_cases.cpp').read_text(encoding='utf-8'))

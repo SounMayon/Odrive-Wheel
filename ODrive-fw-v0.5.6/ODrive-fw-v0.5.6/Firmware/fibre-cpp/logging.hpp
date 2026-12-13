@@ -331,7 +331,7 @@ static inline std::ostream& operator<<(std::ostream& stream, const sys_err&) {
 #define USE_LOG_TOPIC(topic)
 
 struct NullStream {
-    template<typename T> NullStream& operator<<(T val) { return *this; }
+    template<typename T> NullStream& operator<<(T&&) { return *this; }
 };
 
 #define FIBRE_LOG(level) NullStream()

@@ -6,6 +6,8 @@
 #include "eeprom_addresses.h"
 #include "flash_helpers.h"
 #include "stm32f4xx_hal.h"
+#include "Drivers/STM32/stm32_system.h"
+#include "t300_buttons.h"
 
 // Não dá pra incluir low_level.h direto: ele declara funções com Stm32Gpio
 // (classe C++) e arrasta dependências de drivers. Só preciso de uma função
@@ -15,6 +17,7 @@ extern "C" float get_adc_relative_voltage_ch(uint16_t channel);
 // Pra modo ZEROWHEEL — chama o mesmo handler do botão Zero do tool.
 // Captura zeroOffset_ em RAM (NÃO persiste; user salva manualmente).
 extern "C" void ffb_axis_zeroenc(void);
+extern "C" int ffb_storage_ready(void);
 
 // Axis processor (Biquad filter + autorange + min/max manual). Roteia
 // reads de GPIOs em modo AXIS pelo processor quando filter ou autorange
@@ -70,6 +73,12 @@ struct gpio_cfg_t {
 
 static gpio_cfg_t s_cfg[GPIO_INPUTS_COUNT];
 
+static gpio_cfg_t cfg_snapshot(int index) {
+    gpio_cfg_t copy{};
+    CRITICAL_SECTION() { copy = s_cfg[index]; }
+    return copy;
+}
+
 // Cache do último valor filtrado por GPIO (modo AXIS). Atualizado no update
 // loop quando o axis processor processa. Usado por gpio.N.filt? pra UI.
 // 0xFFFF = nunca foi atualizado (GPIO não está em modo AXIS).
@@ -82,11 +91,18 @@ static const uint16_t s_addr_amin[GPIO_INPUTS_COUNT] = { ADR_GPIO1_AMIN, ADR_GPI
 static const uint16_t s_addr_amax[GPIO_INPUTS_COUNT] = { ADR_GPIO1_AMAX, ADR_GPIO2_AMAX, ADR_GPIO3_AMAX, ADR_GPIO4_AMAX, ADR_GPIO6_AMAX };
 
 // Empacota mode/idx/invert em uint16
-static inline uint16_t pack_cfg(uint8_t mode, uint8_t idx, uint8_t invert) {
-    return (uint16_t)((mode & 0x03) | ((idx & 0x3F) << 2) | ((invert & 1) << 8));
+static inline uint16_t pack_cfg(uint8_t mode, uint8_t idx, uint8_t invert,
+                                bool hef_enabled, bool hef_mask_valid) {
+    uint16_t packed = (uint16_t)((mode & 0x03) | ((idx & 0x3F) << 2) | ((invert & 1) << 8));
+    if (mode == GPIO_INPUT_HEF4021) {
+        packed |= GPIO6_CFG_HEF4021_MODE;
+        if (hef_enabled) packed |= GPIO6_CFG_HEF4021_ENABLED;
+        if (hef_mask_valid) packed |= GPIO6_CFG_HEF4021_MASK_VALID;
+    }
+    return packed;
 }
 static inline void unpack_cfg(uint16_t p, uint8_t *mode, uint8_t *idx, uint8_t *invert) {
-    *mode   = (uint8_t)(p & 0x03);
+    *mode   = (p & GPIO6_CFG_HEF4021_MODE) ? GPIO_INPUT_HEF4021 : (uint8_t)(p & 0x03);
     *idx    = (uint8_t)((p >> 2) & 0x3F);
     *invert = (uint8_t)((p >> 8) & 1);
 }
@@ -97,11 +113,12 @@ static inline void unpack_cfg(uint16_t p, uint8_t *mode, uint8_t *idx, uint8_t *
 static void apply_pin_mode(int idx0) {
     if (idx0 < 0 || idx0 >= GPIO_INPUTS_COUNT) return;
     const gpio_pin_t *p = &s_pins[idx0];
+    const gpio_cfg_t cfg = cfg_snapshot(idx0);
     GPIO_InitTypeDef init = {};
     init.Pin = p->pin;
     init.Speed = GPIO_SPEED_FREQ_LOW;
 
-    switch (s_cfg[idx0].mode) {
+    switch (cfg.mode) {
         case GPIO_INPUT_BUTTON:
         case GPIO_INPUT_ZEROWHEEL:    // mesma config de pin: digital pull-up
             init.Mode = GPIO_MODE_INPUT;
@@ -112,6 +129,16 @@ static void apply_pin_mode(int idx0) {
             init.Mode = GPIO_MODE_ANALOG;
             init.Pull = GPIO_NOPULL;
             HAL_GPIO_Init(p->port, &init);
+            break;
+        case GPIO_INPUT_HEF4021:
+            // GPIO 6 is the parallel-load control. Keep PL inactive/high
+            // between reads; the SPI arbiter pulses it only for a HEF frame.
+            if (idx0 != 4) break;
+            HAL_GPIO_WritePin(p->port, p->pin, GPIO_PIN_SET);
+            init.Mode = GPIO_MODE_OUTPUT_PP;
+            init.Pull = GPIO_NOPULL;
+            HAL_GPIO_Init(p->port, &init);
+            HAL_GPIO_WritePin(p->port, p->pin, GPIO_PIN_SET);
             break;
         case GPIO_INPUT_DISABLED:
         default:
@@ -143,8 +170,9 @@ extern "C" void gpio_inputs_init(void) {
         if (Flash_Read(s_addr_cfg[i], &v, false) && v != 0xFFFF) {
             uint8_t m, idx, inv;
             unpack_cfg(v, &m, &idx, &inv);
-            // Sanity: mode válido (0..3 = DISABLED, BUTTON, AXIS, ZEROWHEEL)
-            if (m <= GPIO_INPUT_ZEROWHEEL) {
+            // Mode 4 is encoded with its dedicated GPIO6 flag, preserving the
+            // original two-bit mode field for every existing GPIO setting.
+            if (m <= GPIO_INPUT_ZEROWHEEL || (i == 4 && m == GPIO_INPUT_HEF4021)) {
                 s_cfg[i].mode = m;
                 s_cfg[i].idx = idx;
                 s_cfg[i].invert = inv;
@@ -162,18 +190,29 @@ extern "C" void gpio_inputs_init(void) {
     for (int i = 0; i < GPIO_INPUTS_COUNT; i++) {
         apply_pin_mode(i);
     }
+    t300_buttons_init();
 }
 
 // -------------------- Save --------------------
 extern "C" int gpio_inputs_save(int *writes_out, int *errors_out) {
     int writes = 0, errors = 0;
+    gpio_cfg_t cfg_copy[GPIO_INPUTS_COUNT];
+    CRITICAL_SECTION() {
+        memcpy(cfg_copy, s_cfg, sizeof(cfg_copy));
+    }
+    // t300_buttons_save() commits the complete mask bank before this legacy
+    // config-valid bit is persisted. Snapshot the two flags once so this word
+    // can never advertise a mask state assembled from different moments.
+    const bool hef_enabled = t300_buttons_is_enabled();
+    const bool hef_mask_valid = t300_buttons_mask_valid();
     for (int i = 0; i < GPIO_INPUTS_COUNT; i++) {
         if (!Flash_Write(s_addr_cfg[i],
-                          pack_cfg(s_cfg[i].mode, s_cfg[i].idx, s_cfg[i].invert))) errors++;
+                          pack_cfg(cfg_copy[i].mode, cfg_copy[i].idx, cfg_copy[i].invert,
+                                   hef_enabled, hef_mask_valid))) errors++;
         writes++;
-        if (!Flash_Write(s_addr_amin[i], s_cfg[i].amin)) errors++;
+        if (!Flash_Write(s_addr_amin[i], cfg_copy[i].amin)) errors++;
         writes++;
-        if (!Flash_Write(s_addr_amax[i], s_cfg[i].amax)) errors++;
+        if (!Flash_Write(s_addr_amax[i], cfg_copy[i].amax)) errors++;
         writes++;
     }
     if (writes_out) *writes_out = writes;
@@ -212,9 +251,9 @@ extern "C" void gpio_inputs_update_report(uint64_t *buttons,
     static bool s_zerowheel_was_high[GPIO_INPUTS_COUNT] = { true, true, true, true, true };
 
     for (int i = 0; i < GPIO_INPUTS_COUNT; i++) {
-        // c eh REFERENCIA mutavel pra permitir autocal escrever em amin/amax
-        // diretamente. Antes era const&; o autocal precisa atualizar o estado.
-        gpio_cfg_t &c = s_cfg[i];
+        // Snapshot the shared config briefly; ADC/filter/HAL work stays outside
+        // the critical section so the FFB task never waits on these operations.
+        gpio_cfg_t c = cfg_snapshot(i);
         if (c.mode == GPIO_INPUT_BUTTON) {
             // Botão pra GND com pull-up: pressionado = nível 0.
             // Se invert=1, lógica inversa (active high).
@@ -253,14 +292,21 @@ extern "C" void gpio_inputs_update_report(uint64_t *buttons,
             //   2. (opcional) autocal — aprende AMIN/AMAX em runtime
             //   3. scale_axis pro range HID (-32767..+32767) usando c.amin/c.amax
             uint16_t filt = axis_proc_filter_raw((uint8_t)c.idx, raw);
-            s_last_filtered[i] = filt;  // cache pra gpio.N.filt?
+            __atomic_store_n(&s_last_filtered[i], filt, __ATOMIC_RELEASE);
 
             // Autocal: atualiza AMIN/AMAX direto em RAM. Quando user
             // clicar Save, persiste em flash via slots ADR_GPIO*_AMIN/AMAX
             // ja existentes. Sem duplicacao de estado.
             if (axis_proc_get_autorange_enabled()) {
-                if (filt < c.amin) c.amin = filt;
-                if (filt > c.amax) c.amax = filt;
+                CRITICAL_SECTION() {
+                    if (s_cfg[i].mode == GPIO_INPUT_AXIS && s_cfg[i].idx == c.idx) {
+                        if (filt < s_cfg[i].amin) s_cfg[i].amin = filt;
+                        if (filt > s_cfg[i].amax) s_cfg[i].amax = filt;
+                        c.amin = s_cfg[i].amin;
+                        c.amax = s_cfg[i].amax;
+                        c.invert = s_cfg[i].invert;
+                    }
+                }
             }
 
             int16_t v = scale_axis(filt, c.amin, c.amax, c.invert);
@@ -275,6 +321,10 @@ extern "C" void gpio_inputs_update_report(uint64_t *buttons,
         }
         // GPIO_INPUT_DISABLED: nothing
     }
+
+    // Merge the already sampled HEF state into HID. SPI polling runs on its
+    // own low-priority thread; this path performs no bus access.
+    t300_buttons_merge_hid(buttons);
 }
 
 // -------------------- Setters/getters pra ASCII --------------------
@@ -286,16 +336,30 @@ static inline int idx0_from_inst(uint8_t inst) {
 
 extern "C" uint8_t gpio_inputs_get_mode(uint8_t inst) {
     int i = idx0_from_inst(inst);
-    return (i < 0) ? 0 : s_cfg[i].mode;
+    if (i < 0) return 0;
+    const gpio_cfg_t cfg = cfg_snapshot(i);
+    return cfg.mode;
 }
 extern "C" int gpio_inputs_set_mode(uint8_t inst, uint8_t mode) {
     int i = idx0_from_inst(inst);
-    if (i < 0 || mode > GPIO_INPUT_ZEROWHEEL) return -1;
+    if (i < 0 || mode > GPIO_INPUT_HEF4021) return -1;
+    if (mode == GPIO_INPUT_HEF4021 && i != 4) return -1;
     // Bloqueia mode=AXIS em pinos sem ADC (ex: GPIO 6 = PB2).
     // ZEROWHEEL é digital → funciona em qualquer GPIO (com ou sem ADC).
     if (mode == GPIO_INPUT_AXIS && s_pins[i].adc_channel == GPIO_NO_ADC) return -1;
-    if (s_cfg[i].mode != mode) {
-        s_cfg[i].mode = mode;
+    const gpio_cfg_t old_cfg = cfg_snapshot(i);
+    if (old_cfg.mode != mode) {
+        if (i == 4 && old_cfg.mode == GPIO_INPUT_HEF4021) {
+            const bool was_enabled = t300_buttons_is_enabled();
+            t300_buttons_set_enabled(false);
+            if (t300_buttons_is_reading()) {
+                if (was_enabled) t300_buttons_set_enabled(true);
+                return -1;
+            }
+        }
+        if (i == 4 && mode == GPIO_INPUT_HEF4021)
+            t300_buttons_set_enabled(false);
+        CRITICAL_SECTION() { s_cfg[i].mode = mode; }
         apply_pin_mode(i);
     }
     return 0;
@@ -303,45 +367,53 @@ extern "C" int gpio_inputs_set_mode(uint8_t inst, uint8_t mode) {
 
 extern "C" uint8_t gpio_inputs_get_idx(uint8_t inst) {
     int i = idx0_from_inst(inst);
-    return (i < 0) ? 0 : s_cfg[i].idx;
+    if (i < 0) return 0;
+    const gpio_cfg_t cfg = cfg_snapshot(i);
+    return cfg.idx;
 }
 extern "C" int gpio_inputs_set_idx(uint8_t inst, uint8_t idx) {
     int i = idx0_from_inst(inst);
     if (i < 0 || idx > 63) return -1;
-    s_cfg[i].idx = idx;
+    CRITICAL_SECTION() { s_cfg[i].idx = idx; }
     return 0;
 }
 
 extern "C" uint8_t gpio_inputs_get_invert(uint8_t inst) {
     int i = idx0_from_inst(inst);
-    return (i < 0) ? 0 : s_cfg[i].invert;
+    if (i < 0) return 0;
+    const gpio_cfg_t cfg = cfg_snapshot(i);
+    return cfg.invert;
 }
 extern "C" int gpio_inputs_set_invert(uint8_t inst, uint8_t inv) {
     int i = idx0_from_inst(inst);
     if (i < 0) return -1;
-    s_cfg[i].invert = inv ? 1 : 0;
+    CRITICAL_SECTION() { s_cfg[i].invert = inv ? 1 : 0; }
     return 0;
 }
 
 extern "C" uint16_t gpio_inputs_get_amin(uint8_t inst) {
     int i = idx0_from_inst(inst);
-    return (i < 0) ? 0 : s_cfg[i].amin;
+    if (i < 0) return 0;
+    const gpio_cfg_t cfg = cfg_snapshot(i);
+    return cfg.amin;
 }
 extern "C" int gpio_inputs_set_amin(uint8_t inst, uint16_t v) {
     int i = idx0_from_inst(inst);
     if (i < 0 || v > 4095) return -1;
-    s_cfg[i].amin = v;
+    CRITICAL_SECTION() { s_cfg[i].amin = v; }
     return 0;
 }
 
 extern "C" uint16_t gpio_inputs_get_amax(uint8_t inst) {
     int i = idx0_from_inst(inst);
-    return (i < 0) ? 0 : s_cfg[i].amax;
+    if (i < 0) return 0;
+    const gpio_cfg_t cfg = cfg_snapshot(i);
+    return cfg.amax;
 }
 extern "C" int gpio_inputs_set_amax(uint8_t inst, uint16_t v) {
     int i = idx0_from_inst(inst);
     if (i < 0 || v > 4095) return -1;
-    s_cfg[i].amax = v;
+    CRITICAL_SECTION() { s_cfg[i].amax = v; }
     return 0;
 }
 
@@ -350,16 +422,17 @@ extern "C" int gpio_inputs_set_amax(uint8_t inst, uint16_t v) {
 // 0xFFFF se GPIO não está em modo AXIS ou nunca foi processado.
 extern "C" uint16_t gpio_inputs_get_filt(uint8_t inst) {
     int i = idx0_from_inst(inst);
-    return (i < 0) ? 0xFFFF : s_last_filtered[i];
+    return (i < 0) ? 0xFFFF : __atomic_load_n(&s_last_filtered[i], __ATOMIC_ACQUIRE);
 }
 
 extern "C" uint16_t gpio_inputs_read_raw(uint8_t inst) {
     int i = idx0_from_inst(inst);
     if (i < 0) return 0xFFFF;
-    if (s_cfg[i].mode == GPIO_INPUT_BUTTON || s_cfg[i].mode == GPIO_INPUT_ZEROWHEEL) {
+    const gpio_cfg_t cfg = cfg_snapshot(i);
+    if (cfg.mode == GPIO_INPUT_BUTTON || cfg.mode == GPIO_INPUT_ZEROWHEEL) {
         // Mesma leitura digital: 1 = pressionado (pino em GND), 0 = solto (pull-up high)
         return HAL_GPIO_ReadPin(s_pins[i].port, s_pins[i].pin) == GPIO_PIN_RESET ? 1 : 0;
-    } else if (s_cfg[i].mode == GPIO_INPUT_AXIS) {
+    } else if (cfg.mode == GPIO_INPUT_AXIS) {
         if (s_pins[i].adc_channel == GPIO_NO_ADC) return 0xFFFF;
         float rel = get_adc_relative_voltage_ch(s_pins[i].adc_channel);
         if (rel < 0) rel = 0;

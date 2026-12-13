@@ -208,10 +208,19 @@ extern "C" volatile uint32_t g_arm_success_cnt;
 extern "C" volatile uint32_t g_disarm_call_cnt;
 extern "C" volatile uint32_t g_brake_resistor_armed_snapshot;
 extern "C" volatile uint32_t g_enable_brake_snapshot;
+extern "C" bool odrive_bridge_flash_arm_begin(void);
+extern "C" void odrive_bridge_flash_arm_end(void);
 
 bool Motor::arm(PhaseControlLaw<3>* control_law) {
     g_arm_call_cnt++;
     odrive_drv_trace(0xF0);
+    arm_refused_ = false;
+    // Reserve against flash acquisition before the brake can be released. The
+    // reservation stays active until is_armed_ is published below.
+    if (!odrive_bridge_flash_arm_begin()) {
+        arm_refused_ = true;
+        return false;
+    }
     axis_->mechanical_brake_.release();
     odrive_drv_trace(0xF1);
 
@@ -244,6 +253,7 @@ bool Motor::arm(PhaseControlLaw<3>* control_law) {
             error_ |= Motor::ERROR_BRAKE_RESISTOR_DISARMED;
         }
     }
+    odrive_bridge_flash_arm_end();
     odrive_drv_trace(0xF5);
     return true;
 }
@@ -465,7 +475,9 @@ bool Motor::measure_phase_resistance(float test_current, float max_voltage) {
     control_law.target_current_ = test_current;
     control_law.max_voltage_ = max_voltage;
 
-    arm(&control_law);
+    if (!arm(&control_law)) {
+        return false;
+    }
 
     for (size_t i = 0; i < 3000; ++i) {
         if (!((axis_->requested_state_ == Axis::AXIS_STATE_UNDEFINED) && axis_->motor_.is_armed_)) {
@@ -509,7 +521,9 @@ bool Motor::measure_phase_inductance(float test_voltage) {
     InductanceMeasurementControlLaw control_law;
     control_law.test_voltage_ = test_voltage;
 
-    arm(&control_law);
+    if (!arm(&control_law)) {
+        return false;
+    }
 
     for (size_t i = 0; i < 1250; ++i) {
         if (!((axis_->requested_state_ == Axis::AXIS_STATE_UNDEFINED) && axis_->motor_.is_armed_)) {

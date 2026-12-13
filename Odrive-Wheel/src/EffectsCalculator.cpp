@@ -20,6 +20,7 @@
 #include <stdint.h>
 #include <math.h>
 #include "EffectsCalculator.h"
+#include "effects_flash_store.h"
 #include "Axis.h"
 #include "ledEffects.h"
 #include "eeprom_addresses.h"  // ADR_FFB_*
@@ -661,43 +662,60 @@ void EffectsCalculator::restoreFlash()
 }
 
 // Saves parameters to flash
+static int effects_flash_write_adapter(void *, uint16_t address, uint16_t value)
+{
+	return Flash_Write(address, value) ? 1 : 0;
+}
+
 void EffectsCalculator::saveFlash()
 {
+	(void)saveFlashChecked(nullptr, nullptr);
+}
+
+bool EffectsCalculator::saveFlashChecked(unsigned *writes_out, unsigned *errors_out)
+{
+	effects_flash_item_t items[7];
+	unsigned count = 0U;
 	uint16_t filterStorage;
 
 	// save CF biquad
 	filterStorage = (uint16_t)filter[0].constant.freq & 0x1FF;
 	filterStorage |= ( (uint16_t)filter[0].constant.q & 0x7F ) << 9 ;
-	Flash_Write(ADR_FFB_CF_FILTER, filterStorage);
+	items[count++] = { ADR_FFB_CF_FILTER, filterStorage };
 
 	if(filterProfileId == CUSTOM_PROFILE_ID){ // Only attempt saving if custom profile active
 		// save Friction biquad
 		filterStorage = (uint16_t)filter[CUSTOM_PROFILE_ID].friction.freq & 0x1FF;
 		filterStorage |= ( (uint16_t)filter[CUSTOM_PROFILE_ID].friction.q & 0x7F ) << 9 ;
-		Flash_Write(ADR_FFB_FR_FILTER, filterStorage);
+		items[count++] = { ADR_FFB_FR_FILTER, filterStorage };
 
 		// save Damper biquad
 		filterStorage = (uint16_t)filter[CUSTOM_PROFILE_ID].damper.freq & 0x1FF;
 		filterStorage |= ( (uint16_t)filter[CUSTOM_PROFILE_ID].damper.q & 0x7F ) << 9 ;
-		Flash_Write(ADR_FFB_DA_FILTER, filterStorage);
+		items[count++] = { ADR_FFB_DA_FILTER, filterStorage };
 
 		// save Inertia biquad
 		filterStorage = (uint16_t)filter[CUSTOM_PROFILE_ID].inertia.freq & 0x1FF;
 		filterStorage |= ( (uint16_t)filter[CUSTOM_PROFILE_ID].inertia.q & 0x7F ) << 9 ;
-		Flash_Write(ADR_FFB_IN_FILTER, filterStorage);
+		items[count++] = { ADR_FFB_IN_FILTER, filterStorage };
 	}
 
 	// save the effect gain
 	uint16_t effects = gain.inertia | (gain.friction << 8);
-	Flash_Write(ADR_FFB_EFFECTS1, effects);
+	items[count++] = { ADR_FFB_EFFECTS1, effects };
 
 	effects = gain.spring | (gain.damper << 8);
-	Flash_Write(ADR_FFB_EFFECTS2, effects);
+	items[count++] = { ADR_FFB_EFFECTS2, effects };
 
 	// save the friction rampup zone
 	effects = frictionPctSpeedToRampup | (filterProfileId << 8);
-	Flash_Write(ADR_FFB_EFFECTS3, effects);
+	items[count++] = { ADR_FFB_EFFECTS3, effects };
 
+	const effects_flash_result_t result = effects_flash_store_write(
+		items, count, effects_flash_write_adapter, nullptr);
+	if (writes_out) *writes_out = result.writes;
+	if (errors_out) *errors_out = result.errors;
+	return result.errors == 0U;
 }
 
 void EffectsCalculator::checkFilterCoeff(biquad_constant_t *filter, uint32_t freq,uint8_t q)
