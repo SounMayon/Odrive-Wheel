@@ -434,6 +434,15 @@ static int h_t300_mask(uint8_t, CmdType t, const char *v, char *r, size_t s) {
     return 0;
 }
 
+// Diagnostic read: reports the committed EEPROM value separately from RAM.
+static int h_t300_savedmask(uint8_t, CmdType t, const char*, char *r, size_t s) {
+    if (t != CMD_TYPE_GET) return -1;
+    uint32_t mask = 0U;
+    const int status = t300_buttons_read_saved_mask(&mask);
+    snprintf(r, s, "status=%d mask=%06lX", status, (unsigned long)mask);
+    return 0;
+}
+
 static int h_t300_raw(uint8_t, CmdType t, const char*, char *r, size_t s) {
     if (t != CMD_TYPE_GET) return -1;
     snprintf(r, s, "%06lX", (unsigned long)t300_buttons_get_raw_frame());
@@ -1256,6 +1265,7 @@ const CmdEntry cmdtable[] = {
     { "gpio",  "filt",         h_gpio_filt },         // último valor filtrado (debug/UI)
     { "t300",  "enabled",      h_t300_enabled },
     { "t300",  "mask",         h_t300_mask },
+    { "t300",  "savedmask",     h_t300_savedmask },
     { "t300",  "raw",          h_t300_raw },
     { "t300",  "state",        h_t300_state },
     { "t300",  "stats",        h_t300_stats },
