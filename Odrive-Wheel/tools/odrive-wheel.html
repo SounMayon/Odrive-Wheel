@@ -6363,8 +6363,8 @@ function wireInputsTab() {
     const maskHex = mask.toString(16).padStart(6, '0').toUpperCase();
     // Diagnostic: expose the exact checkbox-derived value before sending it.
     logLine('HEF UI mask calculated: 0x' + maskHex, 'info');
-    const status = document.getElementById('gpio6-hef-status');
-    if (status) status.textContent = 'UI mask calculated: 0x' + maskHex + ' — sending to firmware…';
+    const diagnosticStatus = document.getElementById('gpio6-hef-status');
+    if (diagnosticStatus) diagnosticStatus.textContent = 'UI mask calculated: 0x' + maskHex + ' — sending to firmware…';
     const reply = await sendOffb('t300.mask=0x' + maskHex, false);
     const firmwareMask = parseHefHex(offbValue(reply));
     logLine('HEF firmware mask reply: ' + (firmwareMask === null ? 'unreadable' : '0x' + firmwareMask.toString(16).padStart(6, '0').toUpperCase()), 'info');
