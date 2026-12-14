@@ -5,6 +5,17 @@
 
 bool Controller::apply_config() {
     config_.parent = this;
+
+    // Recover configurations saved by the old Anticogging finalization path:
+    // it left POSITION_CONTROL latched even though this wheel's FFB input
+    // requires TORQUE_CONTROL. Keep this migration limited to an enabled,
+    // pre-calibrated Anticogging map.
+    if (config_.anticogging.pre_calibrated &&
+        config_.anticogging.anticogging_enabled &&
+        config_.control_mode == CONTROL_MODE_POSITION_CONTROL) {
+        config_.control_mode = CONTROL_MODE_TORQUE_CONTROL;
+    }
+
     update_filter_gains();
     return true;
 }
