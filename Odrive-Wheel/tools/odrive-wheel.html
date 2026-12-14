@@ -5965,7 +5965,7 @@ function buildInputsHTML() {
         <div style="font-size:12px;line-height:1.4;color:var(--warn)" data-i18n="inputs.hef_warning">
           Shared MISO is read only while encoder CSn is inactive. The 1 kΩ resistor limits conflict current; it does not isolate the outputs.
         </div>
-        <div style="display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:4px 10px">
+        <div id="gpio6-hef-mask" style="display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:4px 10px">
           ${Array.from({ length: 24 }, (_, bit) => '<label style="display:flex;align-items:center;gap:5px;font-size:12px;white-space:nowrap"><input type="checkbox" data-hef-bit="' + bit + '"><span>Bit ' + String(bit).padStart(2, '0') + ' / HID ' + String(bit + 9).padStart(2, '0') + '</span><i id="gpio6-hef-live-' + bit + '" style="font-style:normal;color:var(--fg-dim)">●</i></label>').join('')}
         </div>
         <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
