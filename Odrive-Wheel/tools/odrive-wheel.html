@@ -21117,8 +21117,29 @@ async function formatOffbEEPROM() {
     throw new Error('EEPROM format authorization failed: ' + (armed || 'no reply'));
   }
   const result = payload(await sendCmd('sys.eeformat!', true));
-  if (result !== 'formatRC=0 cookieWriteRC=0 cookieReadRC=0 cookie=0004 ready=0 reboot required') {
-    throw new Error('EEPROM format failed: ' + (result || 'no reply'));
+  if (!result) {
+    throw new Error('EEPROM format failed: no reply');
+  }
+
+  // Parse named fields instead of comparing the whole response string.
+  // Newer firmware also reports unlockRC and lockRC; older firmware may omit
+  // them. Every reported operation must succeed and the cookie must verify.
+  const fields = Object.fromEntries(
+    [...result.matchAll(/([A-Za-z][A-Za-z0-9_]*)=([^\\s]+)/g)]
+      .map(([, key, value]) => [key, value])
+  );
+  const required = ['formatRC', 'cookieWriteRC', 'cookieReadRC'];
+  const missing = required.filter(key => !(key in fields));
+  const failed = ['unlockRC', ...required, 'lockRC']
+    .filter(key => key in fields && fields[key] !== '0');
+
+  if (missing.length || failed.length || fields.cookie !== '0004' ||
+      fields.ready !== '0' || !/reboot required/.test(result)) {
+    throw new Error(
+      'EEPROM format failed: ' + result +
+      (missing.length ? ' (missing: ' + missing.join(', ') + ')' : '') +
+      (failed.length ? ' (non-zero: ' + failed.join(', ') + ')' : '')
+    );
   }
   return result;
 }
