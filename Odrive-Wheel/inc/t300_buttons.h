@@ -37,6 +37,8 @@ bool t300_buttons_has_sample(void);
 uint32_t t300_buttons_get_sample_age_ms(void);
 void t300_buttons_get_snapshot(t300_buttons_snapshot_t *snapshot);
 int t300_buttons_save(int *writes_out, int *errors_out);
+// Read the committed EEPROM mask independently of the current RAM mask.
+int t300_buttons_read_saved_mask(uint32_t *mask_out);
 void t300_buttons_merge_hid(uint64_t *buttons);
 bool t300_buttons_is_reading(void);
 
