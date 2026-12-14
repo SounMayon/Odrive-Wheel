@@ -21125,8 +21125,12 @@ async function formatOffbEEPROM() {
   // Newer firmware also reports unlockRC and lockRC; older firmware may omit
   // them. Every reported operation must succeed and the cookie must verify.
   const fields = Object.fromEntries(
-    [...result.matchAll(/([A-Za-z][A-Za-z0-9_]*)=([^\\s]+)/g)]
-      .map(([, key, value]) => [key, value])
+    result.trim().split(/\s+/).map(token => {
+      const separator = token.indexOf('=');
+      return separator < 0
+        ? [token, '']
+        : [token.slice(0, separator), token.slice(separator + 1)];
+    }).filter(([key]) => key)
   );
   const required = ['formatRC', 'cookieWriteRC', 'cookieReadRC'];
   const missing = required.filter(key => !(key in fields));
