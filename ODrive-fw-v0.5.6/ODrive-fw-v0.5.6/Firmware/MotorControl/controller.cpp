@@ -68,6 +68,13 @@ void Controller::start_anticogging_calibration() {
     anticogging_returning_home_ = false;
     anticogging_phase_elapsed_ = 0.0f;
     anticogging_valid_ = false;
+
+    // Always acquire map entry 0 at the encoder's zero position, not at
+    // whichever physical position the wheel happened to have on start.
+    input_pos_ = 0.0f;
+    input_vel_ = 0.0f;
+    input_torque_ = 0.0f;
+    input_pos_updated();
     config_.anticogging.calib_anticogging = true;
 }
 
