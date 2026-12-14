@@ -90,6 +90,7 @@ public:
     
     // TODO: make this more similar to other calibration loops
     void start_anticogging_calibration();
+    void cancel_anticogging_calibration();
     float remove_anticogging_bias();
     bool anticogging_calibration(float pos_estimate, float vel_estimate);
     
@@ -132,6 +133,9 @@ public:
     bool trajectory_done_ = true;
 
     bool anticogging_valid_ = false;
+    ControlMode anticogging_saved_control_mode_ = CONTROL_MODE_TORQUE_CONTROL;
+    bool anticogging_returning_home_ = false;
+    float anticogging_phase_elapsed_ = 0.0f;
     float mechanical_power_ = 0.0f; // [W]
     float electrical_power_ = 0.0f; // [W]
 
