@@ -47,23 +47,52 @@ void Controller::move_incremental(float displacement, bool from_input_pos = true
     input_pos_updated();
 }
 
+// Maximum time allowed to settle at one map point or return to center.
+static constexpr float kAnticoggingPointTimeoutSeconds = 5.0f;
+static constexpr float kAnticoggingHomeTimeoutSeconds = 15.0f;
+
 void Controller::start_anticogging_calibration() {
-    // Ensure the cogging map was correctly allocated earlier and that the motor is capable of calibrating
-    if (axis_->error_ == Axis::ERROR_NONE) {
-        config_.anticogging.calib_anticogging = true;
-        // Garante que feedforward NÃO contamine a medida do vel_integrator_torque
-        // durante a cal. Se valid já está true (mapa anterior carregado), seria
-        // somado em `torque +=` na linha ~383 e a leitura do integrador refletiria
-        // só o RESÍDUO, não o cogging total. No fim da cal (linha ~99) valid é
-        // re-setado pra true automaticamente.
-        anticogging_valid_ = false;
+    if (axis_->error_ != Axis::ERROR_NONE || config_.anticogging.calib_anticogging)
+        return;
+
+    // Remember the normal operating mode and enter position control only for
+    // the calibration. Restore it on both success and cancellation.
+    anticogging_saved_control_mode_ = config_.control_mode;
+    config_.control_mode = CONTROL_MODE_POSITION_CONTROL;
+    if (!control_mode_updated()) {
+        config_.control_mode = anticogging_saved_control_mode_;
+        return;
     }
+
+    config_.anticogging.index = 0;
+    anticogging_returning_home_ = false;
+    anticogging_phase_elapsed_ = 0.0f;
+    anticogging_valid_ = false;
+    config_.anticogging.calib_anticogging = true;
+}
+
+void Controller::cancel_anticogging_calibration() {
+    if (!config_.anticogging.calib_anticogging && !anticogging_returning_home_)
+        return;
+
+    // A cancelled calibration has overwritten part of the old map. Fail
+    // closed so the incomplete map cannot be re-enabled by the boot path.
+    config_.anticogging.calib_anticogging = false;
+    config_.anticogging.pre_calibrated = false;
+    config_.anticogging.index = 0;
+    anticogging_returning_home_ = false;
+    anticogging_phase_elapsed_ = 0.0f;
+    anticogging_valid_ = false;
+
+    config_.control_mode = anticogging_saved_control_mode_;
+    if (config_.control_mode >= CONTROL_MODE_POSITION_CONTROL)
+        control_mode_updated();
 }
 
 float Controller::remove_anticogging_bias()
 {
     auto& cogmap = config_.anticogging.cogging_map;
-    
+
     auto sum = std::accumulate(std::begin(cogmap), std::end(cogmap), 0.0f);
     auto average = sum / std::size(cogmap);
 
@@ -76,36 +105,80 @@ float Controller::remove_anticogging_bias()
 
 
 /*
- * This anti-cogging implementation iterates through each encoder position,
- * waits for zero velocity & position error,
- * then samples the current required to maintain that position.
- * 
- * This holding current is added as a feedforward term in the control loop.
+ * The calibration samples 3600 holding-torque values. It then removes the
+ * constant component, commands the motor home with feed-forward disabled,
+ * and only enables the completed map after the axis has settled at zero.
  */
 bool Controller::anticogging_calibration(float pos_estimate, float vel_estimate) {
-    float pos_err = input_pos_ - pos_estimate;
-    if (std::abs(pos_err) <= config_.anticogging.calib_pos_threshold / (float)axis_->encoder_.config_.cpr &&
-        std::abs(vel_estimate) < config_.anticogging.calib_vel_threshold / (float)axis_->encoder_.config_.cpr) {
-        config_.anticogging.cogging_map[std::clamp<uint32_t>(config_.anticogging.index++, 0, 3600)] = vel_integrator_torque_;
-    }
-    if (config_.anticogging.index < 3600) {
+    const float pos_threshold =
+        config_.anticogging.calib_pos_threshold / (float)axis_->encoder_.config_.cpr;
+    const float vel_threshold =
+        config_.anticogging.calib_vel_threshold / (float)axis_->encoder_.config_.cpr;
+    const bool settled =
+        std::abs(input_pos_ - pos_estimate) <= pos_threshold &&
+        std::abs(vel_estimate) < vel_threshold;
+
+    anticogging_phase_elapsed_ += current_meas_period;
+
+    if (!anticogging_returning_home_) {
+        if (settled) {
+            if (config_.anticogging.index >= 3600) {
+                cancel_anticogging_calibration();
+                return false;
+            }
+
+            // Valid indices are 0..3599 (the map has exactly 3600 entries).
+            config_.anticogging.cogging_map[config_.anticogging.index] =
+                vel_integrator_torque_;
+            ++config_.anticogging.index;
+            anticogging_phase_elapsed_ = 0.0f;
+        } else if (anticogging_phase_elapsed_ >= kAnticoggingPointTimeoutSeconds) {
+            cancel_anticogging_calibration();
+            return false;
+        }
+
+        if (config_.anticogging.index < 3600) {
+            config_.control_mode = CONTROL_MODE_POSITION_CONTROL;
+            input_pos_ = config_.anticogging.index * axis_->encoder_.getCoggingRatio();
+            input_vel_ = 0.0f;
+            input_torque_ = 0.0f;
+            input_pos_updated();
+            return false;
+        }
+
+        // All 3600 samples are now present. Remove the mean before returning
+        // home, but keep the map disabled until the return is confirmed.
+        remove_anticogging_bias();
+        anticogging_returning_home_ = true;
+        anticogging_phase_elapsed_ = 0.0f;
         config_.control_mode = CONTROL_MODE_POSITION_CONTROL;
-        input_pos_ = config_.anticogging.index * axis_->encoder_.getCoggingRatio();
+        input_pos_ = 0.0f;
         input_vel_ = 0.0f;
         input_torque_ = 0.0f;
         input_pos_updated();
         return false;
-    } else {
+    }
+
+    // Return-home phase. Do not mark the map valid until the motor has
+    // actually reached and settled at the zero position.
+    if (settled) {
+        config_.control_mode = anticogging_saved_control_mode_;
+        if (config_.control_mode >= CONTROL_MODE_POSITION_CONTROL)
+            control_mode_updated();
+
         config_.anticogging.index = 0;
-        config_.control_mode = CONTROL_MODE_POSITION_CONTROL;
-        input_pos_ = 0.0f;  // Send the motor home
-        input_vel_ = 0.0f;
-        input_torque_ = 0.0f;
-        input_pos_updated();
-        anticogging_valid_ = true;
         config_.anticogging.calib_anticogging = false;
+        anticogging_returning_home_ = false;
+        anticogging_phase_elapsed_ = 0.0f;
+        anticogging_valid_ = true;
         return true;
     }
+
+    if (anticogging_phase_elapsed_ >= kAnticoggingHomeTimeoutSeconds) {
+        cancel_anticogging_calibration();
+    }
+
+    return false;
 }
 
 void Controller::set_input_pos_and_steps(float const pos) {
