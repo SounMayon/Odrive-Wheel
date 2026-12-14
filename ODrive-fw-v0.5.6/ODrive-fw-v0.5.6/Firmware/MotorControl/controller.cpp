@@ -58,6 +58,12 @@ void Controller::start_anticogging_calibration() {
     // Remember the normal operating mode and enter position control only for
     // the calibration. Restore it on both success and cancellation.
     anticogging_saved_control_mode_ = config_.control_mode;
+    // This firmware's normal FFB path injects torque in TORQUE_CONTROL.
+    // POSITION_CONTROL here can be a leftover from the old calibration bug;
+    // do not preserve that latched centering mode as the post-calibration mode.
+    if (anticogging_saved_control_mode_ == CONTROL_MODE_POSITION_CONTROL)
+        anticogging_saved_control_mode_ = CONTROL_MODE_TORQUE_CONTROL;
+
     config_.control_mode = CONTROL_MODE_POSITION_CONTROL;
     if (!control_mode_updated()) {
         config_.control_mode = anticogging_saved_control_mode_;
