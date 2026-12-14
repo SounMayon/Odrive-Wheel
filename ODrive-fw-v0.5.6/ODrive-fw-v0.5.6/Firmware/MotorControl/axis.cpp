@@ -355,6 +355,10 @@ bool Axis::run_closed_loop_control_loop() {
     set_step_dir_active(config_.enable_step_dir && config_.step_dir_always_on);
     stop_closed_loop_control();
 
+    // If CLOSED_LOOP_CONTROL was interrupted while Anticogging was active,
+    // clear the partial calibration after disarming and restore the old mode.
+    controller_.cancel_anticogging_calibration();
+
     return check_for_errors();
 }
 
