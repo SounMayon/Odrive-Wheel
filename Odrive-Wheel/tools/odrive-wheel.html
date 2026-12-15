@@ -5402,7 +5402,11 @@ function decodeErr(hexVal, bitMap) {
    ========================================================================= */
 let port = null, reader = null, writer = null;
 let readBuffer = '';
-let pendingReplies = [];  // {resolve, timeout}
+let pendingReplies = [];  // une seule transaction série peut être en attente
+let _serialQueue = Promise.resolve();
+let _serialQueueDepth = 0;
+let _serialGeneration = 0;
+let _serialDesynchronized = false;
 const LOG_MAX = 500;
 let logPaused = false;
 
@@ -6520,7 +6524,7 @@ function wireInputsTab() {
         const snapshotReply = await sendOffb('t300.snapshot?', false);
         const snapshot = offbValue(snapshotReply) || '';
         const field = name => {
-          const match = snapshot.match(new RegExp('(?:^|\\s)' + name + '=([^\\s]+)'));
+          const match = snapshot.match(new RegExp('(?:^|\\s)' + name + '=([^\s]+)'));
           return match ? match[1] : null;
         };
         const valid = field('valid') === '1';
@@ -8031,23 +8035,15 @@ function wireSetupTab() {
       if (el) { el.textContent = '— V'; el.style.color = 'var(--fg-muted)'; }
       return;
     }
-    // Local helper: espera pendingReplies drenar (até maxMs), senão descarta
-    // stragglers. Reset defensivo pra evitar queue desync ODrive ASCII —
-    // uma resposta atrasada de write anterior (>80 ms) pode ter caído em
-    // pendente errado; começamos daqui com pipeline garantidamente limpo.
+    // Attend que toutes les transactions déjà lancées soient terminées.
+    // Ne jamais vider pendingReplies à la main : une réponse tardive pourrait
+    // sinon être attribuée à la commande suivante.
     const _spWaitQuiescent = async (maxMs) => {
-      const deadline = performance.now() + maxMs;
-      while (pendingReplies.length > 0 && performance.now() < deadline) {
-        await new Promise(r => setTimeout(r, 20));
-      }
-      if (pendingReplies.length > 0) {
-        for (const p of pendingReplies) {
-          clearTimeout(p.timeout);
-          try { p.resolve(null); } catch (err) {}
-        }
-        pendingReplies.length = 0;
-        readBuffer = '';
-        logLine('setup vbus: flushed stale pending replies', 'err');
+      const quiet = await _waitSerialQuiet(maxMs, 60);
+      if (!quiet) {
+        _serialDesynchronized = true;
+        _serialGeneration++;
+        throw new Error('serial channel did not become quiet; disconnect and reconnect');
       }
     };
     const orig = btn.textContent;
@@ -8061,8 +8057,8 @@ function wireSetupTab() {
     try {
       // Deixa ticks in-flight terminarem antes de mandar nosso primeiro read.
       await new Promise(r => setTimeout(r, 100));
-      // 0. Flush defensivo — garante pipeline limpo antes de qualquer read/write.
-      await _spWaitQuiescent(300);
+      // 0. Attend la fin des éventuelles transactions de polling déjà lancées.
+      await _spWaitQuiescent(2500);
 
       // 1. Lê vbus_voltage atual via Serial
       const s = await readProp('vbus_voltage').catch(() => null);
@@ -8090,12 +8086,7 @@ function wireSetupTab() {
       const rampStart = v + 0.1;
       const rampEnd   = rampStart + 1;
 
-      // 3. Escreve os 5 configs manualmente COM settle delay entre write e
-      //    readback. Fix pra queue desync: se o write demora pra ODrive
-      //    responder (>80 ms writeProp timeout), a resposta atrasada chegava
-      //    na próxima readback e contaminava o valor. Com 30 ms de settle e
-      //    pendingReplies vazio nesse intervalo, a linha atrasada cai em
-      //    shift() vazio (line 14882 `if (p)`) e é silenciosamente descartada.
+      // 3. Escreve e relê cada parâmetro dans une transaction exclusive.
       const writes = [
         { path: 'config.dc_bus_undervoltage_trip_level', val: uv.toFixed(2),        bool: false },
         { path: 'config.dc_bus_overvoltage_trip_level',  val: ov.toFixed(2),        bool: false },
@@ -8113,11 +8104,7 @@ function wireSetupTab() {
           else        inp.value   = w.val;
         }
         try {
-          await writeProp(w.path, w.val);
-          // Settle 30 ms — janela pra resposta atrasada do write cair em
-          // shift() vazio antes da próxima readback.
-          await new Promise(r => setTimeout(r, 30));
-          const vv = await readProp(w.path);
+          const vv = await writeAndReadProp(w.path, w.val);
           if (vv !== null) {
             if (inp) setInputValue(inp, vv, /*markSynced=*/true);
             ok++;
@@ -16007,6 +15994,12 @@ async function connect() {
     await port.open({ baudRate: 115200, dataBits: 8, stopBits: 1, parity: 'none' });
     writer = port.writable.getWriter();
     reader = port.readable.getReader();
+    // Toute transaction mise en file avant cette connexion appartient à
+    // l'ancienne session et ne doit jamais être envoyée sur le nouveau port.
+    _serialGeneration++;
+    _serialDesynchronized = false;
+    pendingReplies.length = 0;
+    readBuffer = '';
     setStatus(t('status.connected'), 'connected');
     toggleControls(true);
     logLine('--- conectado ---');
@@ -16026,6 +16019,15 @@ async function connect() {
 async function disconnect() {
   stopPolling && stopPolling();
   if (typeof ffbPollStop === 'function') ffbPollStop();
+  // Invalide les commandes en attente et interdit toute reprise sur un flux
+  // dont une réponse tardive pourrait encore arriver.
+  _serialGeneration++;
+  _serialDesynchronized = true;
+  for (const p of pendingReplies.splice(0)) {
+    clearTimeout(p.timeout);
+    try { p.resolve(null); } catch (e) {}
+  }
+  readBuffer = '';
   try {
     if (reader) { await reader.cancel(); reader.releaseLock(); reader = null; }
     if (writer) { writer.releaseLock(); writer = null; }
@@ -16063,82 +16065,115 @@ async function readLoop() {
   }
 }
 
-async function sendCmd(cmd, expectReply) {
+// Serial ASCII/OpenFFBoard: todas as transações passam por uma fila exclusiva.
+// Sem IDs de correlação no protocolo, nunca pode haver duas respostas esperadas
+// em voo ao mesmo tempo.
+function _withSerialLock(fn) {
+  const generation = _serialGeneration;
+  _serialQueueDepth++;
+  const run = _serialQueue.then(async () => {
+    try {
+      if (generation !== _serialGeneration) {
+        throw new Error('transaction cancelled: serial connection changed');
+      }
+      if (_serialDesynchronized) {
+        throw new Error('serial link desynchronized; disconnect and reconnect');
+      }
+      return await fn();
+    } finally {
+      _serialQueueDepth = Math.max(0, _serialQueueDepth - 1);
+    }
+  });
+  _serialQueue = run.then(() => undefined, () => undefined);
+  return run;
+}
+
+// Appelé uniquement avec le verrou acquis. Pour les writes ODrive, le firmware
+// ne répond qu'en cas d'erreur : on installe donc le récepteur AVANT l'envoi et
+// on garde le canal réservé pendant la courte fenêtre de réponse d'erreur.
+async function _sendCmdUnlocked(cmd, expectReply) {
   if (!writer) throw new Error('not connected');
   logLine('→ ' + cmd, 'tx');
-  await writer.write(new TextEncoder().encode(cmd + '\n'));
-  if (!expectReply) return null;
+
+  const isOdriveWrite = !expectReply && /^w\s/.test(cmd);
+  if (!expectReply && !isOdriveWrite) {
+    await writer.write(new TextEncoder().encode(cmd + '\n'));
+    return null;
+  }
+
   return new Promise((resolve, reject) => {
-    const timeout = setTimeout(() => {
-      // === RESYNC GUARD ===
-      // Quando um comando dá timeout, a resposta TARDIA do firmware ainda
-      // vai chegar e ser entregue ao PRÓXIMO comando na fila — dessincronização
-      // permanente: cada comando passa a receber a resposta do anterior.
-      // Sintoma: P_brake recebia valor de vbus, RPM lia ibus, etc.
-      //
-      // Fix: ao detectar timeout, ABORTA TODOS os outros pendings também e
-      // descarta o readBuffer. Próximas leituras começam fresh, em sincronia.
-      // Custo: outros polls (overlay/debug/etc) pulam um ciclo — todos têm
-      // inFlight guard, vão retentar no próximo tick.
-      const queuedBefore = pendingReplies.length;
-      for (const p of pendingReplies) {
-        clearTimeout(p.timeout);
-        try { p.resolve(null); } catch (e) {}
+    let settled = false;
+    const entry = {
+      timeout: null,
+      resolve: (line) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(entry.timeout);
+        if (isOdriveWrite) logLine('write rejeitado: ' + cmd + ' → ' + line, 'err');
+        resolve(line);
       }
-      pendingReplies.length = 0;
-      readBuffer = '';
-      if (queuedBefore > 1) {
-        logLine('sendCmd timeout — flushed ' + (queuedBefore - 1) + ' other in-flight commands pra ressincronizar fila', 'err');
+    };
+
+    entry.timeout = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      const idx = pendingReplies.indexOf(entry);
+      if (idx >= 0) pendingReplies.splice(idx, 1);
+      if (expectReply) {
+        // Une réponse tardive ne peut pas être distinguée de la suivante :
+        // on bloque donc la session jusqu'à une vraie reconnexion.
+        _serialDesynchronized = true;
+        _serialGeneration++;
+        readBuffer = '';
+        reject(new Error('timeout'));
+      } else {
+        // Aucun retour pendant la fenêtre d'erreur ODrive = écriture acceptée.
+        resolve(null);
       }
-      reject(new Error('timeout'));
-    }, 2000);
-    pendingReplies.push({ resolve, timeout });
+    }, expectReply ? 2000 : 80);
+
+    // L'entrée est enregistrée avant writer.write : aucune réponse rapide ne
+    // peut arriver avant son propriétaire dans la file.
+    pendingReplies.push(entry);
+    writer.write(new TextEncoder().encode(cmd + '\n')).catch((error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(entry.timeout);
+      const idx = pendingReplies.indexOf(entry);
+      if (idx >= 0) pendingReplies.splice(idx, 1);
+      reject(error);
+    });
   });
+}
+
+async function sendCmd(cmd, expectReply) {
+  return _withSerialLock(() => _sendCmdUnlocked(cmd, expectReply));
 }
 
 async function readProp(path) {
   try {
     return await sendCmd('r ' + path, true);
   } catch (e) {
-    logLine('r ' + path + ' → timeout', 'err');
+    logLine('r ' + path + ' → ' + e.message, 'err');
     return null;
   }
 }
 
 async function writeProp(path, value) {
-  // ODrive ASCII: writes respondem APENAS em erro ("not implemented" para
-  // readonly properties, "invalid property" para path desconhecido).
-  // Em sucesso o firmware não emite nada.
-  //
-  // Bug que isso evita: sem absorver a resposta de erro, ela vaza pro
-  // próximo pending na fila — o readback subsequente recebe "not implemented"
-  // em vez do valor real, contaminando o campo seguinte do import/save.
-  //
-  // Estratégia: push um pending temporário com janela de 80 ms. Se chegar
-  // alguma resposta nesse intervalo, é o erro do ODrive — loga e descarta.
-  // Sem resposta = sucesso. ODrive tipicamente responde em < 5 ms quando
-  // vai responder, então 80 ms é margem confortável.
-  if (!writer) throw new Error('not connected');
-  const cmd = 'w ' + path + ' ' + value;
-  logLine('→ ' + cmd, 'tx');
-  await writer.write(new TextEncoder().encode(cmd + '\n'));
-  return new Promise((resolve) => {
-    const entry = {
-      resolve: null,  // preenchido abaixo
-      timeout: null,
-    };
-    entry.timeout = setTimeout(() => {
-      // Nenhuma resposta — assume sucesso, remove o pending da fila.
-      const idx = pendingReplies.indexOf(entry);
-      if (idx >= 0) pendingReplies.splice(idx, 1);
-      resolve(null);
-    }, 80);
-    entry.resolve = (line) => {
-      clearTimeout(entry.timeout);
-      logLine('write rejeitado: ' + cmd + ' → ' + line, 'err');
-      resolve(line);
-    };
-    pendingReplies.push(entry);
+  return await sendCmd('w ' + path + ' ' + value, false);
+}
+
+// Écriture + relecture sous le même verrou : aucun poll ne peut s'intercaler
+// entre les deux et le champ UI n'est validé qu'après lecture de sa propre clé.
+async function writeAndReadProp(path, value) {
+  return _withSerialLock(async () => {
+    const writeReply = await _sendCmdUnlocked('w ' + path + ' ' + value, false);
+    if (writeReply !== null) {
+      throw new Error('ODrive rejected write: ' + writeReply);
+    }
+    const readback = await _sendCmdUnlocked('r ' + path, true);
+    if (readback === null) throw new Error('readback failed for ' + path);
+    return readback;
   });
 }
 
@@ -16854,7 +16889,18 @@ function buildTabs() {
         const btnWrite = document.createElement('button');
         btnWrite.textContent = '✓';
         btnWrite.title = 'Gravar no device';
-        btnWrite.onclick = () => writeOne(input);
+        btnWrite.onclick = async () => {
+          btnWrite.disabled = true;
+          try {
+            await writeOne(input);
+            toast('Paramètre écrit et relu : ' + path, 'ok');
+          } catch (e) {
+            logLine('writeOne non confirmé ' + path + ' → ' + e.message, 'err');
+            toast('Écriture non confirmée : ' + e.message, 'err');
+          } finally {
+            btnWrite.disabled = false;
+          }
+        };
         valWrap.appendChild(btnWrite);
       }
       // J da anti-oscilação: atalho pro teste que mede (Aceleração e RPM).
@@ -20147,18 +20193,48 @@ async function readOne(input) {
   if (v !== null) setInputValue(input, v, /*markSynced=*/false);  // BRANCO após read
 }
 
+function _serialValuesMatch(expected, actual, type) {
+  const aText = String(expected).trim();
+  const bText = String(actual).trim();
+  if (type === 'bool') {
+    const toBool = (v) => {
+      const s = v.toLowerCase();
+      if (s === '1' || s === 'true' || s === 'on') return true;
+      if (s === '0' || s === 'false' || s === 'off') return false;
+      return null;
+    };
+    const aBool = toBool(aText);
+    const bBool = toBool(bText);
+    return aBool !== null && bBool !== null && aBool === bBool;
+  }
+  const aNum = Number(aText);
+  const bNum = Number(bText);
+  if (Number.isFinite(aNum) && Number.isFinite(bNum)) {
+    return Math.abs(aNum - bNum) <= Math.max(1e-6, Math.abs(aNum) * 1e-6);
+  }
+  return aText === bText;
+}
+
 async function writeOne(input) {
   const val = getInputValue(input);
   const proto = input.dataset.protocol || 'odrv';
   if (proto === 'offb') {
-    // OpenFFBoard write returns valor ecoado, atualiza UI já com a resposta
+    // L'écho OpenFFBoard est lui aussi vérifié avant de marquer le champ vert.
     const r = await writePropOffb(input.dataset.path, val);
-    if (r !== null) setInputValue(input, r, /*markSynced=*/true);  // VERDE após ✓
+    if (r === null) throw new Error('aucune réponse OpenFFBoard pour ' + input.dataset.path);
+    if (!_serialValuesMatch(val, r, input.dataset.type)) {
+      throw new Error('valeur confirmée différente pour ' + input.dataset.path +
+                      ' : demandé=' + val + ', reçu=' + r);
+    }
+    setInputValue(input, r, /*markSynced=*/true);
   } else {
-    await writeProp(input.dataset.path, val);
-    // Readback ODrive
-    const v = await readProp(input.dataset.path);
-    if (v !== null) setInputValue(input, v, /*markSynced=*/true);  // VERDE após ✓
+    const v = await writeAndReadProp(input.dataset.path, val);
+    if (!_serialValuesMatch(val, v, input.dataset.type)) {
+      logLine('readback mismatch ' + input.dataset.path +
+              ' : demandé=' + val + ', relu=' + v, 'err');
+      throw new Error('readback différent : demandé ' + val + ', relu ' + v);
+    }
+    setInputValue(input, v, /*markSynced=*/true);
   }
 }
 
@@ -20183,14 +20259,13 @@ let _bulkReadBusy = 0;
 function _isBulkBusy() { return _bulkReadBusy > 0; }
 window._isBulkBusy = _isBulkBusy;   // expor pra polls que vivem em outro escopo
 
-// Espera o canal serial ficar quieto: nenhuma resposta pendente por quietMs
-// seguidos. Os polls disparam o comando seguinte logo que a resposta anterior
-// chega, então um intervalo quieto significa que a cadeia deles terminou.
+// Attend que la file série ET le récepteur actif restent vides pendant quietMs.
+// Le compteur inclut les transactions en attente derrière le verrou.
 async function _waitSerialQuiet(maxMs = 2500, quietMs = 60) {
   const deadline = performance.now() + maxMs;
   let quietSince = null;
   while (performance.now() < deadline) {
-    if (pendingReplies.length === 0) {
+    if (_serialQueueDepth === 0 && pendingReplies.length === 0) {
       if (quietSince === null) quietSince = performance.now();
       else if (performance.now() - quietSince >= quietMs) return true;
     } else {
@@ -21117,8 +21192,33 @@ async function formatOffbEEPROM() {
     throw new Error('EEPROM format authorization failed: ' + (armed || 'no reply'));
   }
   const result = payload(await sendCmd('sys.eeformat!', true));
-  if (result !== 'formatRC=0 cookieWriteRC=0 cookieReadRC=0 cookie=0004 ready=0 reboot required') {
-    throw new Error('EEPROM format failed: ' + (result || 'no reply'));
+  if (!result) {
+    throw new Error('EEPROM format failed: no reply');
+  }
+
+  // Parse named fields instead of comparing the whole response string.
+  // Newer firmware also reports unlockRC and lockRC; older firmware may omit
+  // them. Every reported operation must succeed and the cookie must verify.
+  const fields = Object.fromEntries(
+    result.trim().split(/\s+/).map(token => {
+      const separator = token.indexOf('=');
+      return separator < 0
+        ? [token, '']
+        : [token.slice(0, separator), token.slice(separator + 1)];
+    }).filter(([key]) => key)
+  );
+  const required = ['formatRC', 'cookieWriteRC', 'cookieReadRC'];
+  const missing = required.filter(key => !(key in fields));
+  const failed = ['unlockRC', ...required, 'lockRC']
+    .filter(key => key in fields && fields[key] !== '0');
+
+  if (missing.length || failed.length || fields.cookie !== '0004' ||
+      fields.ready !== '0' || !/reboot required/.test(result)) {
+    throw new Error(
+      'EEPROM format failed: ' + result +
+      (missing.length ? ' (missing: ' + missing.join(', ') + ')' : '') +
+      (failed.length ? ' (non-zero: ' + failed.join(', ') + ')' : '')
+    );
   }
   return result;
 }
