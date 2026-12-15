@@ -6524,7 +6524,7 @@ function wireInputsTab() {
         const snapshotReply = await sendOffb('t300.snapshot?', false);
         const snapshot = offbValue(snapshotReply) || '';
         const field = name => {
-          const token = snapshot.split(/\\s+/).find(part => part.startsWith(name + '='));
+          const token = snapshot.split(/\s+/).find(part => part.startsWith(name + '='));
           return token ? token.slice(name.length + 1) : null;
         };
         const valid = field('valid') === '1';
