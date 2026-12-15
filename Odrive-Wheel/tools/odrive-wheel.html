@@ -16889,7 +16889,18 @@ function buildTabs() {
         const btnWrite = document.createElement('button');
         btnWrite.textContent = '✓';
         btnWrite.title = 'Gravar no device';
-        btnWrite.onclick = () => writeOne(input);
+        btnWrite.onclick = async () => {
+          btnWrite.disabled = true;
+          try {
+            await writeOne(input);
+            toast('Paramètre écrit et relu : ' + path, 'ok');
+          } catch (e) {
+            logLine('writeOne non confirmé ' + path + ' → ' + e.message, 'err');
+            toast('Écriture non confirmée : ' + e.message, 'err');
+          } finally {
+            btnWrite.disabled = false;
+          }
+        };
         valWrap.appendChild(btnWrite);
       }
       // J da anti-oscilação: atalho pro teste que mede (Aceleração e RPM).
