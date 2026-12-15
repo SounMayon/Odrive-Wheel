@@ -16106,9 +16106,9 @@ async function _sendCmdUnlocked(cmd, expectReply) {
   if (!writer) throw new Error('not connected');
   logLine('→ ' + cmd, 'tx');
 
-  const isOdriveWrite = !expectReply && /^w\\s/.test(cmd);
+  const isOdriveWrite = !expectReply && /^w\s/.test(cmd);
   if (!expectReply && !isOdriveWrite) {
-    await writer.write(new TextEncoder().encode(cmd + '\\n'));
+    await writer.write(new TextEncoder().encode(cmd + '\n'));
     return null;
   }
 
@@ -16146,7 +16146,7 @@ async function _sendCmdUnlocked(cmd, expectReply) {
     // L'entrée est enregistrée avant writer.write : aucune réponse rapide ne
     // peut arriver avant son propriétaire dans la file.
     pendingReplies.push(entry);
-    writer.write(new TextEncoder().encode(cmd + '\\n')).catch((error) => {
+    writer.write(new TextEncoder().encode(cmd + '\n')).catch((error) => {
       if (settled) return;
       settled = true;
       clearTimeout(entry.timeout);
