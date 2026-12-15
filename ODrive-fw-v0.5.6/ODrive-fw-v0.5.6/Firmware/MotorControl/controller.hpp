@@ -136,6 +136,11 @@ public:
     ControlMode anticogging_saved_control_mode_ = CONTROL_MODE_TORQUE_CONTROL;
     bool anticogging_returning_home_ = false;
     float anticogging_phase_elapsed_ = 0.0f;
+    // Filter the PLL velocity estimate during anticogging settling. The raw
+    // estimate has quantization ripple at standstill; comparing it directly
+    // against a one-count/second threshold can prevent every sample.
+    float anticogging_filtered_vel_estimate_ = 0.0f;
+    bool anticogging_velocity_filter_initialized_ = false;
     float mechanical_power_ = 0.0f; // [W]
     float electrical_power_ = 0.0f; // [W]
 
