@@ -81,6 +81,8 @@ void Controller::start_anticogging_calibration() {
     config_.anticogging.index = 0;
     anticogging_returning_home_ = false;
     anticogging_phase_elapsed_ = 0.0f;
+    anticogging_filtered_vel_estimate_ = axis_->encoder_.vel_estimate_.present().value_or(0.0f);
+    anticogging_velocity_filter_initialized_ = true;
     anticogging_valid_ = false;
 
     // Always acquire map entry 0 at the encoder's zero position, not at
@@ -103,6 +105,8 @@ void Controller::cancel_anticogging_calibration() {
     config_.anticogging.index = 0;
     anticogging_returning_home_ = false;
     anticogging_phase_elapsed_ = 0.0f;
+    anticogging_filtered_vel_estimate_ = 0.0f;
+    anticogging_velocity_filter_initialized_ = false;
     anticogging_valid_ = false;
 
     config_.control_mode = anticogging_saved_control_mode_;
@@ -135,9 +139,24 @@ bool Controller::anticogging_calibration(float pos_estimate, float vel_estimate)
         config_.anticogging.calib_pos_threshold / (float)axis_->encoder_.config_.cpr;
     const float vel_threshold =
         config_.anticogging.calib_vel_threshold / (float)axis_->encoder_.config_.cpr;
+    // The encoder PLL velocity output contains quantization ripple at
+    // standstill. Low-pass it before applying the configured velocity
+    // threshold; keep the position tolerance instantaneous so real movement
+    // cannot be hidden by the filter.
+    constexpr float kVelocityFilterTimeConstantSeconds = 0.10f;
+    if (!anticogging_velocity_filter_initialized_) {
+        anticogging_filtered_vel_estimate_ = vel_estimate;
+        anticogging_velocity_filter_initialized_ = true;
+    } else {
+        const float alpha = current_meas_period /
+            (kVelocityFilterTimeConstantSeconds + current_meas_period);
+        anticogging_filtered_vel_estimate_ +=
+            alpha * (vel_estimate - anticogging_filtered_vel_estimate_);
+    }
+
     const bool settled =
         std::abs(input_pos_ - pos_estimate) <= pos_threshold &&
-        std::abs(vel_estimate) < vel_threshold;
+        std::abs(anticogging_filtered_vel_estimate_) < vel_threshold;
 
     anticogging_phase_elapsed_ += current_meas_period;
 
@@ -191,6 +210,8 @@ bool Controller::anticogging_calibration(float pos_estimate, float vel_estimate)
         config_.anticogging.calib_anticogging = false;
         anticogging_returning_home_ = false;
         anticogging_phase_elapsed_ = 0.0f;
+        anticogging_filtered_vel_estimate_ = 0.0f;
+        anticogging_velocity_filter_initialized_ = false;
         anticogging_valid_ = true;
         return true;
     }

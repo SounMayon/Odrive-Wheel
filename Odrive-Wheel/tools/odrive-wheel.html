@@ -17036,6 +17036,7 @@ function buildTabs() {
   const btnAnticogCancel = document.getElementById('btn-anticog-cancel');
   if (btnAnticog) {
     let anticogPollTimer = null;
+    let anticogStarted = false;
 
     const stopAnticogPoll = () => {
       if (anticogPollTimer) { clearInterval(anticogPollTimer); anticogPollTimer = null; }
@@ -17059,6 +17060,7 @@ function buildTabs() {
 
     // Restaura UI pro estado "idle". Compartilhado entre done / cancel / error.
     const resetAnticogUI = () => {
+      anticogStarted = false;
       btnAnticog.disabled    = false;
       btnAnticog.style.display = '';
       btnAnticog.textContent = t('ctrl.anticog_btn');
@@ -17083,7 +17085,9 @@ function buildTabs() {
       if (typeof window._isBulkBusy === 'function' && window._isBulkBusy()) return;
       const idx = parseInt(await readProp('axis0.controller.config.anticogging.index') || '0', 10);
       const valid = await readProp('axis0.controller.anticogging_valid');
+      const active = await readProp('axis0.controller.config.anticogging.calib_anticogging');
       const axisErr = parseInt(await readProp('axis0.error') || '0', 10);
+      const isActive = active === 'True' || active === '1';
       const progEl = document.getElementById('anticog-progress');
       const validEl = document.getElementById('anticog-valid');
       if (progEl) {
@@ -17101,6 +17105,13 @@ function buildTabs() {
         logLine('anticog cal aborted: axis.error=0x' + axisErr.toString(16), 'err');
         // Mesmo no caminho de erro restaura TORQUE pra deixar o axis usável
         // depois que o usuário limpar os erros (sc) e re-armar.
+        await restoreTorqueMode();
+        resetAnticogUI();
+      } else if (anticogStarted && !isActive && valid !== 'True') {
+        // Firmware can cancel on a timeout without raising axis.error.
+        stopAnticogPoll();
+        toast(t('ctrl.anticog_fail'), 'err');
+        logLine('anticog cal stopped by firmware (calib_anticogging=0, valid=0, index=' + idx + ')', 'err');
         await restoreTorqueMode();
         resetAnticogUI();
       } else if (valid === 'True' && idx === 0) {
@@ -17147,6 +17158,7 @@ function buildTabs() {
         return;
       }
 
+      anticogStarted = true;
       toast(t('ctrl.anticog_started'), 'ok');
       // Poll a cada 1s pra atualizar progresso visualmente
       updateAnticogProgress();
