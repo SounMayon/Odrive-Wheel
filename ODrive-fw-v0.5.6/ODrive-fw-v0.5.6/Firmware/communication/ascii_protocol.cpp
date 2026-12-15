@@ -346,6 +346,17 @@ void AsciiProtocol::process_line(cbufptr_t buffer) {
             }
             break;
         }
+        case 'A': {                                                            // Last Anticogging timeout diagnostics
+            const Controller& c = axes[0].controller_;
+            respond(use_checksum, "A ph=%u i=%lu p=%.1f rv=%.4f fv=%.4f t=%.2f",
+                (unsigned)c.anticogging_timeout_phase_,
+                (unsigned long)c.anticogging_timeout_index_,
+                (double)c.anticogging_timeout_pos_error_counts_,
+                (double)c.anticogging_timeout_raw_velocity_,
+                (double)c.anticogging_timeout_filtered_velocity_,
+                (double)c.anticogging_timeout_elapsed_);
+            break;
+        }
         case 'j': {                                                            // Anticogging valid read — j
             // Retorna o estado de anticogging_valid_ runtime — flag que decide
             // se torque += cogging_map[idx] é injetado a cada ciclo do controller.
