@@ -141,6 +141,13 @@ public:
     // against a one-count/second threshold can prevent every sample.
     float anticogging_filtered_vel_estimate_ = 0.0f;
     bool anticogging_velocity_filter_initialized_ = false;
+    // Last Anticogging timeout snapshot; read with the custom ASCII command 'A'.
+    uint32_t anticogging_timeout_index_ = 0;
+    uint8_t anticogging_timeout_phase_ = 0; // 1 = map point, 2 = return home
+    float anticogging_timeout_pos_error_counts_ = 0.0f;
+    float anticogging_timeout_raw_velocity_ = 0.0f;
+    float anticogging_timeout_filtered_velocity_ = 0.0f;
+    float anticogging_timeout_elapsed_ = 0.0f;
     float mechanical_power_ = 0.0f; // [W]
     float electrical_power_ = 0.0f; // [W]
 
