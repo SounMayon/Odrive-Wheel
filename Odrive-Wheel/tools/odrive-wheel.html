@@ -6524,8 +6524,8 @@ function wireInputsTab() {
         const snapshotReply = await sendOffb('t300.snapshot?', false);
         const snapshot = offbValue(snapshotReply) || '';
         const field = name => {
-          const match = snapshot.match(new RegExp('(?:^|\\s)' + name + '=([^\s]+)'));
-          return match ? match[1] : null;
+          const token = snapshot.split(/\\s+/).find(part => part.startsWith(name + '='));
+          return token ? token.slice(name.length + 1) : null;
         };
         const valid = field('valid') === '1';
         const health = document.getElementById('gpio6-hef-health');
