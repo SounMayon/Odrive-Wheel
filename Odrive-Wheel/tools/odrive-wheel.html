@@ -5404,6 +5404,7 @@ let port = null, reader = null, writer = null;
 let readBuffer = '';
 let pendingReplies = [];  // une seule transaction série peut être en attente
 let _serialQueue = Promise.resolve();
+let _serialQueueDepth = 0;
 let _serialGeneration = 0;
 let _serialDesynchronized = false;
 const LOG_MAX = 500;
@@ -8034,23 +8035,15 @@ function wireSetupTab() {
       if (el) { el.textContent = '— V'; el.style.color = 'var(--fg-muted)'; }
       return;
     }
-    // Local helper: espera pendingReplies drenar (até maxMs), senão descarta
-    // stragglers. Reset defensivo pra evitar queue desync ODrive ASCII —
-    // uma resposta atrasada de write anterior (>80 ms) pode ter caído em
-    // pendente errado; começamos daqui com pipeline garantidamente limpo.
+    // Attend que toutes les transactions déjà lancées soient terminées.
+    // Ne jamais vider pendingReplies à la main : une réponse tardive pourrait
+    // sinon être attribuée à la commande suivante.
     const _spWaitQuiescent = async (maxMs) => {
-      const deadline = performance.now() + maxMs;
-      while (pendingReplies.length > 0 && performance.now() < deadline) {
-        await new Promise(r => setTimeout(r, 20));
-      }
-      if (pendingReplies.length > 0) {
-        for (const p of pendingReplies) {
-          clearTimeout(p.timeout);
-          try { p.resolve(null); } catch (err) {}
-        }
-        pendingReplies.length = 0;
-        readBuffer = '';
-        logLine('setup vbus: flushed stale pending replies', 'err');
+      const quiet = await _waitSerialQuiet(maxMs, 60);
+      if (!quiet) {
+        _serialDesynchronized = true;
+        _serialGeneration++;
+        throw new Error('serial channel did not become quiet; disconnect and reconnect');
       }
     };
     const orig = btn.textContent;
@@ -8064,8 +8057,8 @@ function wireSetupTab() {
     try {
       // Deixa ticks in-flight terminarem antes de mandar nosso primeiro read.
       await new Promise(r => setTimeout(r, 100));
-      // 0. Flush defensivo — garante pipeline limpo antes de qualquer read/write.
-      await _spWaitQuiescent(300);
+      // 0. Attend la fin des éventuelles transactions de polling déjà lancées.
+      await _spWaitQuiescent(2500);
 
       // 1. Lê vbus_voltage atual via Serial
       const s = await readProp('vbus_voltage').catch(() => null);
@@ -8093,12 +8086,7 @@ function wireSetupTab() {
       const rampStart = v + 0.1;
       const rampEnd   = rampStart + 1;
 
-      // 3. Escreve os 5 configs manualmente COM settle delay entre write e
-      //    readback. Fix pra queue desync: se o write demora pra ODrive
-      //    responder (>80 ms writeProp timeout), a resposta atrasada chegava
-      //    na próxima readback e contaminava o valor. Com 30 ms de settle e
-      //    pendingReplies vazio nesse intervalo, a linha atrasada cai em
-      //    shift() vazio (line 14882 `if (p)`) e é silenciosamente descartada.
+      // 3. Escreve e relê cada parâmetro dans une transaction exclusive.
       const writes = [
         { path: 'config.dc_bus_undervoltage_trip_level', val: uv.toFixed(2),        bool: false },
         { path: 'config.dc_bus_overvoltage_trip_level',  val: ov.toFixed(2),        bool: false },
@@ -8116,11 +8104,7 @@ function wireSetupTab() {
           else        inp.value   = w.val;
         }
         try {
-          await writeProp(w.path, w.val);
-          // Settle 30 ms — janela pra resposta atrasada do write cair em
-          // shift() vazio antes da próxima readback.
-          await new Promise(r => setTimeout(r, 30));
-          const vv = await readProp(w.path);
+          const vv = await writeAndReadProp(w.path, w.val);
           if (vv !== null) {
             if (inp) setInputValue(inp, vv, /*markSynced=*/true);
             ok++;
@@ -16086,14 +16070,19 @@ async function readLoop() {
 // em voo ao mesmo tempo.
 function _withSerialLock(fn) {
   const generation = _serialGeneration;
+  _serialQueueDepth++;
   const run = _serialQueue.then(async () => {
-    if (generation !== _serialGeneration) {
-      throw new Error('transaction cancelled: serial connection changed');
+    try {
+      if (generation !== _serialGeneration) {
+        throw new Error('transaction cancelled: serial connection changed');
+      }
+      if (_serialDesynchronized) {
+        throw new Error('serial link desynchronized; disconnect and reconnect');
+      }
+      return await fn();
+    } finally {
+      _serialQueueDepth = Math.max(0, _serialQueueDepth - 1);
     }
-    if (_serialDesynchronized) {
-      throw new Error('serial link desynchronized; disconnect and reconnect');
-    }
-    return await fn();
   });
   _serialQueue = run.then(() => undefined, () => undefined);
   return run;
@@ -20259,14 +20248,13 @@ let _bulkReadBusy = 0;
 function _isBulkBusy() { return _bulkReadBusy > 0; }
 window._isBulkBusy = _isBulkBusy;   // expor pra polls que vivem em outro escopo
 
-// Espera o canal serial ficar quieto: nenhuma resposta pendente por quietMs
-// seguidos. Os polls disparam o comando seguinte logo que a resposta anterior
-// chega, então um intervalo quieto significa que a cadeia deles terminou.
+// Attend que la file série ET le récepteur actif restent vides pendant quietMs.
+// Le compteur inclut les transactions en attente derrière le verrou.
 async function _waitSerialQuiet(maxMs = 2500, quietMs = 60) {
   const deadline = performance.now() + maxMs;
   let quietSince = null;
   while (performance.now() < deadline) {
-    if (pendingReplies.length === 0) {
+    if (_serialQueueDepth === 0 && pendingReplies.length === 0) {
       if (quietSince === null) quietSince = performance.now();
       else if (performance.now() - quietSince >= quietMs) return true;
     } else {
