@@ -173,6 +173,12 @@ bool Controller::anticogging_calibration(float pos_estimate, float vel_estimate)
             ++config_.anticogging.index;
             anticogging_phase_elapsed_ = 0.0f;
         } else if (anticogging_phase_elapsed_ >= kAnticoggingPointTimeoutSeconds) {
+            anticogging_timeout_index_ = config_.anticogging.index;
+            anticogging_timeout_phase_ = 1;
+            anticogging_timeout_pos_error_counts_ = std::abs(input_pos_ - pos_estimate) * axis_->encoder_.config_.cpr;
+            anticogging_timeout_raw_velocity_ = vel_estimate;
+            anticogging_timeout_filtered_velocity_ = anticogging_filtered_vel_estimate_;
+            anticogging_timeout_elapsed_ = anticogging_phase_elapsed_;
             cancel_anticogging_calibration();
             return false;
         }
@@ -217,6 +223,12 @@ bool Controller::anticogging_calibration(float pos_estimate, float vel_estimate)
     }
 
     if (anticogging_phase_elapsed_ >= kAnticoggingHomeTimeoutSeconds) {
+        anticogging_timeout_index_ = config_.anticogging.index;
+        anticogging_timeout_phase_ = 2;
+        anticogging_timeout_pos_error_counts_ = std::abs(input_pos_ - pos_estimate) * axis_->encoder_.config_.cpr;
+        anticogging_timeout_raw_velocity_ = vel_estimate;
+        anticogging_timeout_filtered_velocity_ = anticogging_filtered_vel_estimate_;
+        anticogging_timeout_elapsed_ = anticogging_phase_elapsed_;
         cancel_anticogging_calibration();
     }
 
