@@ -42,6 +42,7 @@ Le pipeline de lecture HEF ne publie pas d'échantillon partiel. L'arbitrage SPI
 | m-06 | **MINEUR** | La couverture de tests ne démontre pas les scénarios de lecture EEPROM en erreur, l'arbitrage SPI réel, les courses inter-tâches ni le comportement matériel HEF. |
 | m-07 | **MINEUR** | Le firmware ne détecte pas la présence électrique de la chaîne HEF ; une trame de trois octets terminée par `HAL_OK` est considérée exploitable. |
 | m-08 | **MINEUR** | Le transfert DRV8301 peut réserver SPI3 jusqu'à 100 ms sur un timeout HAL, pendant lesquels l'encodeur ne fait que compter des contentions et sauter des échantillons. |
+| m-09 | **MINEUR** | La documentation de `transfer()` promet d'attendre un bus occupé, alors que l'implémentation retourne immédiatement `false` avec `contended=true`. |
 
 ---
 
@@ -293,6 +294,16 @@ Le pipeline de lecture HEF ne publie pas d'échantillon partiel. L'arbitrage SPI
    - Le code ne dispose ni de CRC HEF ni d'un identifiant de présence. Le mapping physique validé n'est pas remis en cause.
 
 4. **Confiance :** élevée sur l'absence de détection ; moyenne sur l'apparition de boutons fantômes, dépendante du câblage et des niveaux électriques.
+
+### m-09 — Contrat de timeout documenté différemment du comportement réel
+
+**Catégorie : MINEUR**  
+**Confiance : élevée.**
+
+1. **Fichiers et fonctions :** `stm32_spi_arbiter.hpp:61–79` et `stm32_spi_arbiter.cpp:108–125`.
+2. **Scénario de reproduction :** appeler `transfer()` pendant que `bus_reserved_`, `async_active_` ou une tâche DMA est active.
+3. **Conséquence potentielle :** le commentaire public promet une attente jusqu'à libération ou timeout ; l'implémentation renvoie immédiatement `false` et marque la contention. Les clients actuels inspectés traitent ce retour, mais un futur client pourrait le prendre pour une erreur matérielle ou croire qu'un délai d'attente a été respecté.
+4. **Confiance :** élevée sur l'écart documentation/implémentation ; aucun défaut observé dans les clients actuels.
 
 ### m-08 — Timeout DRV8301 long pouvant monopoliser SPI3
 
