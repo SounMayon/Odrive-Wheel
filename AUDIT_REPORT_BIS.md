@@ -316,6 +316,21 @@ Dans `ffb_task.cpp`, le calcul FFB reste dans sa boucle dédiée ; le polling HE
 
 Réserve distincte : les setters EQ/OscillationGuard ne prennent pas le même verrou que le calcul, comme décrit en M-02. L'absence de modification des algorithmes de référence ne prouve donc pas l'absence de course lors d'un réglage live.
 
+### 5.1 bis Modifications firmware moteur/ODrive par rapport à EAGABRIEL
+
+Les différences importantes relevées dans les sources moteur sont les suivantes :
+
+- **`Motor::arm()` — `MotorControl/motor.cpp:214–257` :** ajout de `odrive_bridge_flash_arm_begin/end`. La réservation est prise avant la libération du frein et relâchée après le résultat d'armement. Elle empêche une sauvegarde/effacement Flash concurrent avec l'armement. Le calcul de courant et la loi de couple ne sont pas modifiés par cet ajout.
+- **`Axis::run_lockin_spin()` — `MotorControl/axis.cpp:185–220` :** ajout d'un callback `on_armed`, appelé seulement après que `Motor::arm()` a réussi. Les calibrations encodeur déplacent dans ce callback l'initialisation des compteurs/états de mesure ; une tentative refusée par FlashGuard ne détruit donc pas les valeurs précédemment calibrées.
+- **Gestion de refus d'armement et arrêt — `MotorControl/axis.cpp:264–264, 334–358, 383–423` :** les chemins qui démarrent le closed loop et le homing propagent le refus ; l'état homed et l'erreur endstop précédente sont restaurés si le démarrage a été refusé. L'arrêt annule aussi une calibration anticogging partielle. Ces changements protègent l'état de configuration ; ils ne changent pas le calcul FFB.
+- **`Encoder` — `MotorControl/encoder.cpp:296–302, 348–352, 415–425` :** les états de calibration index/hall ne sont initialisés qu'après armement effectif. Pour le transfert SPI absolu, l'encodeur utilise le chemin polled de l'arbitre ; une contention est comptée comme échantillon manqué et laisse le PLL interpoler la dernière position valide (`encoder.cpp:716–730`). Une vraie erreur HAL reste transmise au callback d'erreur encodeur.
+- **`Drv8301` — `Drivers/DRV8301/drv8301.cpp:89–127, 148–170, 234–311` :** ajout d'un résultat SPI à trois états (succès, contention, erreur matérielle), d'un cache des derniers registres de statut et d'une temporisation de reprise après contention. Cela évite de transformer une réservation HEF/encodeur normale en faux défaut matériel. Les transferts restent sur l'arbitre partagé.
+- **NVM ODrive — `MotorControl/main.cpp:175–221` :** les opérations de sauvegarde et d'effacement NVM sont entourées de `odrive_bridge_flash_begin/end`. Le chargement de configuration au démarrage reste une lecture et n'est pas bloqué.
+- **`ffb_task.cpp` :** ajouts de l'initialisation stockage précoce, du chemin de migration, du thread HEF et du comptage des erreurs de sauvegarde. La boucle de calcul FFB existante n'a pas été remplacée.
+- **`board_v3.cpp` et `stm32_spi_arbiter.cpp/.hpp` :** les deux DRV8301, les encodeurs et HEF partagent l'instance SPI3 ; les callbacks SPI3 rejoignent le même arbitre.
+
+Ces changements sont cohérents avec l'objectif d'exclusion des opérations Flash et de contention SPI. Leur innocuité reste conditionnée par les réserves identifiées en C-01, C-02, M-01 et M-02 : FlashGuard ne couvre pas automatiquement les opérations de maintenance MT6835, et les paramètres FFB live ne sont pas tous synchronisés.
+
 ### 5.2 Lecture HEF : ordre des octets, brut, filtré, anti-rebond et publication
 
 Fichier `Odrive-Wheel/src/t300_buttons.cpp` :
