@@ -41,6 +41,7 @@ Le pipeline de lecture HEF ne publie pas d'échantillon partiel. L'arbitrage SPI
 | m-05 | **MINEUR** | Le script de build peut mettre à jour des sous-modules, télécharger des scripts et installer des dépendances automatiquement. |
 | m-06 | **MINEUR** | La couverture de tests ne démontre pas les scénarios de lecture EEPROM en erreur, l'arbitrage SPI réel, les courses inter-tâches ni le comportement matériel HEF. |
 | m-07 | **MINEUR** | Le firmware ne détecte pas la présence électrique de la chaîne HEF ; une trame de trois octets terminée par `HAL_OK` est considérée exploitable. |
+| m-08 | **MINEUR** | Le transfert DRV8301 peut réserver SPI3 jusqu'à 100 ms sur un timeout HAL, pendant lesquels l'encodeur ne fait que compter des contentions et sauter des échantillons. |
 
 ---
 
@@ -266,6 +267,7 @@ Le pipeline de lecture HEF ne publie pas d'échantillon partiel. L'arbitrage SPI
    - Simuler les interruptions physiques à l'intérieur des opérations Flash EEPROM, et pas uniquement un callback write qui échoue avant mutation.
    - Exécuter des accès SPI DMA/polled/HEF simultanés, un timeout réel, un CSn observé au scope et une panne de callback DMA.
    - Tester les courses EQ/Axis avec le thread FFB et le thread USB.
+   - L'arbre contient `test_drv8301_spi_policy.cpp`, qui teste la classification/politique DRV8301, mais aucun test host dédié `test_spi_arbiter` ou `test_t300_buttons` n'a été trouvé.
    - Tester le vrai navigateur Web UI HEF ; `test_webhid_reports.cjs` porte sur des rapports HID FFB, pas sur le panneau HEF.
    - Le test SimHub vérifie le parsing du bitmask et l'indexation Button01–Button32, mais ne charge pas le plugin dans une instance SimHub réelle.
    - Le test FlashGuard est un test séquentiel du modèle d'état, pas une simulation d'ordonnancement RTOS.
@@ -291,6 +293,16 @@ Le pipeline de lecture HEF ne publie pas d'échantillon partiel. L'arbitrage SPI
    - Le code ne dispose ni de CRC HEF ni d'un identifiant de présence. Le mapping physique validé n'est pas remis en cause.
 
 4. **Confiance :** élevée sur l'absence de détection ; moyenne sur l'apparition de boutons fantômes, dépendante du câblage et des niveaux électriques.
+
+### m-08 — Timeout DRV8301 long pouvant monopoliser SPI3
+
+**Catégorie : MINEUR**  
+**Confiance : élevée sur la durée de réservation ; moyenne sur l'effet moteur.**
+
+1. **Fichiers et fonctions :** `ODrive-fw-v0.5.6/ODrive-fw-v0.5.6/Firmware/Drivers/DRV8301/drv8301.cpp`, `Drv8301::transfer_word()`, lignes **260–270** ; `stm32_spi_arbiter.cpp:148–173` ; `MotorControl/encoder.cpp:716–730`.
+2. **Scénario de reproduction :** provoquer un transfert HAL DRV8301 qui ne termine pas normalement. Le client passe `timeout_ms=100` à l'arbitre ; pendant l'attente, `bus_reserved_` reste détenu. Les demandes encodeur arrivent en contention et sont sautées.
+3. **Conséquence potentielle :** jusqu'à 100 ms de réservation SPI3 sur ce chemin d'erreur, avec plusieurs échantillons encodeur non lus et extrapolation PLL de la dernière position. Le FFB ne bloque pas sur SPI, mais la fraîcheur de l'angle peut être réduite. Le chemin normal termine bien avant le timeout ; ce constat concerne le cas de panne HAL.
+4. **Confiance :** élevée sur le timeout et l'exclusion ; moyenne sur le résultat mécanique, qui dépend de la réaction des protections moteur à la panne DRV.
 
 ---
 
