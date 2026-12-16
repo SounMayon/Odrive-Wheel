@@ -38,7 +38,7 @@ Le HEAD actuel de FINAL est postérieur au commit audité par Claude. Le compara
 - `Odrive-Wheel/src/t300_buttons.cpp:142–157` : polling minimum de 5 ms, puis appel à `transfer_latch_high(..., 2U, 1U, ...)`. Le timeout HAL transmis est donc **1 ms**.
 - `Odrive-Wheel/src/ffb_task.cpp:511–515` : la tâche HEF appelle `t300_buttons_update()`, puis `osDelay(5U)`.
 - `Odrive-Wheel/src/ffb_task.cpp:781–784` : tâche HEF de priorité `osPriorityLow`, distincte du thread FFB `osPriorityAboveNormal`.
-- `FreeRTOSConfig.h:101` : `configTICK_RATE_HZ = 1000`.
+- `FreeRTOSConfig.h:101` : `configTICK_RATE_HZ = 1000` ; `Board/v3/Src/stm32f4xx_hal_timebase_TIM.c:100–119` configure aussi la base HAL TIM14 à 1 ms.
 - `stm32_spi_arbiter.cpp:221–234` : l'arbitre appelle `HAL_SPI_Receive()`, remonte PL, libère la réservation et retourne uniquement `status == HAL_OK`.
 - HAL embarqué `ThirdParty/STM32F4xx_HAL_Driver/Src/stm32f4xx_hal_spi.c:617–630` : en maître 2 lignes, `HAL_SPI_Receive` délègue à `HAL_SPI_TransmitReceive`.
 - Même HAL, lignes `938–969` : la boucle de transfert teste le timeout après les opérations d'émission/réception et sort sur `HAL_TIMEOUT`.
@@ -52,7 +52,7 @@ Si le timeout survient après l'émission d'un octet et avant la lecture de sa r
 
 ### Ce que Claude affirme trop fortement
 
-- Le taux « environ 4 % par lecture » n'est **pas démontré**. Il suppose des phases de démarrage uniformément distribuées. Or le polling est nominalement à 5 ms et le tick FreeRTOS à 1 ms : les phases peuvent être corrélées, selon le point de départ et la gigue de scheduling. Le comportement peut être très différent de 4 % (aucun timeout, ou des timeouts répétitifs si la phase tombe mal).
+- Le taux « environ 4 % par lecture » n'est **pas démontré**. Il suppose des phases de démarrage uniformément distribuées. Le polling est nominalement à 5 ms ; le tick FreeRTOS et la base HAL TIM14 sont tous deux à 1 ms, mais ce sont deux bases temporelles distinctes. Leur phase relative et la gigue de scheduling ne sont pas mesurées. Le comportement peut donc être très différent de 4 % (aucun timeout, ou des timeouts répétitifs si la phase tombe mal).
 - La trame décalée est un risque techniquement plausible à partir du chemin d'erreur HAL, mais aucun test host ni capture matérielle ne prouve que le registre DR contient effectivement l'octet résiduel dans la séquence réelle.
 - Le code ne publie pas le buffer de l'appel qui retourne `HAL_TIMEOUT` : `t300_buttons.cpp:158–164` sort sans modifier `s_raw_frame`, `s_state` ou `s_have_sample`. La faiblesse est qu'un **appel ultérieur retournant HAL_OK** pourrait, selon l'état périphérique, publier des octets mal alignés. Il faut distinguer cela d'une publication directe d'un buffer partiel.
 
