@@ -17,7 +17,7 @@ Les numéros de ligne ci-dessous sont ceux des fichiers de `FINAL` au commit ind
 
 ## 2. Conclusion exécutive
 
-<badge>NON RECOMMANDÉ POUR ESSAIS MATÉRIELS</badge>
+**Verdict : NON RECOMMANDÉ POUR ESSAIS MATÉRIELS**
 
 Deux défauts justifient à eux seuls ce verdict :
 
@@ -90,10 +90,11 @@ Le pipeline de lecture HEF ne publie pas d'échantillon partiel. L'arbitrage SPI
    - `Odrive-Wheel/src/odrive_bridge.cpp`, `odrive_bridge_mt6835_program_eeprom()`, lignes **215–232**.
    - `Odrive-Wheel/src/odrive_bridge.cpp`, `enc_spi_thread()`, lignes **26–42**, particulièrement **35–41**.
    - `ODrive-fw-v0.5.6/ODrive-fw-v0.5.6/Firmware/MotorControl/motor.cpp`, `Motor::arm()`, lignes **214–257**.
-   - `Odrive-Wheel/src/cmd_table.cpp`, `h_sys_mteeprom()`, lignes **1096–1101**.
+   - `Odrive-Wheel/src/cmd_table.cpp`, `h_sys_mtzero()`, lignes **1088–1093**, et `h_sys_mteeprom()`, lignes **1096–1101**.
 
 2. **Scénario de reproduction :**
    - En mode MT6835, moteur désarmé, exécuter `sys.mteeprom!` (ou `sys.mteeprom?`, qui est également accepté).
+   - `h_sys_mtzero()` et `h_sys_mteeprom()` acceptent aussi `CMD_TYPE_GET` : une requête `?` exécute donc une action mutante (mise à zéro volatile ou programmation EEPROM), au lieu d'être une lecture.
    - `odrive_bridge_mt6835_program_eeprom()` vérifie `motor_.is_armed_`, fixe ensuite `mt6835_spi_pause_until_tick_ = now + 6500`, puis attend deux ticks avec `osDelay(2)`.
    - Pendant ou après cette fenêtre, demander le closed loop depuis une autre tâche.
    - `Motor::arm()` réserve uniquement le FlashGuard via `odrive_bridge_flash_arm_begin()`. La programmation MT6835 n'a pas positionné `s_flash_guard.busy` et n'a pas réservé `arm_in_progress`. L'armement peut donc réussir.
@@ -327,7 +328,7 @@ Fichier `Odrive-Wheel/src/t300_buttons.cpp` :
 
 **Échantillon partiel : CONFORME.** Aucun octet n'est copié dans les variables publiques avant le succès complet du transfert de trois octets. Un tampon local partiellement rempli après timeout n'est pas publié. Le brut et le filtré sont des états distincts ; les instantanés cohérents passent par la fonction de snapshot.
 
-Le masque 24 bits est appliqué au moment de la fusion HID (`t300_buttons.cpp:306–314`), pas à la valeur brute de diagnostic. Les commandes série exposent brut, état filtré, masque, activation et statistiques dans `cmd_table.cpp:391–430`. Le panneau Web traduit le numéro de mode UI 5 vers le mode firmware 4 et utilise les commandes HEF dans `tools/odrive-wheel.html` (notamment autour des lignes **6187–6231**, **6344–6379** et **6430–6515**).
+Le masque 24 bits est appliqué au moment de la fusion HID (`t300_buttons.cpp:306–314`), pas à la valeur brute de diagnostic. Les commandes série exposent brut, état filtré, masque, activation et statistiques dans `cmd_table.cpp:416–480`. Le panneau Web traduit le numéro de mode UI 5 vers le mode firmware 4 et utilise les commandes HEF dans `tools/odrive-wheel.html` (notamment autour des lignes **6187–6231**, **6344–6379** et **6430–6515**).
 
 ### 5.3 Concurrence des données HEF et configuration GPIO
 
