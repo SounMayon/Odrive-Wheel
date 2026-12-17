@@ -85,6 +85,17 @@ void Controller::start_anticogging_calibration() {
     anticogging_velocity_filter_initialized_ = true;
     anticogging_valid_ = false;
 
+    // Clear the previous diagnostic snapshot for this new calibration run.
+    anticogging_timeout_index_ = 0;
+    anticogging_timeout_phase_ = 0;
+    anticogging_timeout_reason_ = 0;
+    anticogging_timeout_pos_error_counts_ = 0.0f;
+    anticogging_timeout_raw_velocity_ = 0.0f;
+    anticogging_timeout_filtered_velocity_ = 0.0f;
+    anticogging_timeout_elapsed_ = 0.0f;
+    anticogging_timeout_axis_error_ = 0;
+    anticogging_timeout_motor_error_ = 0;
+
     // Always acquire map entry 0 at the encoder's zero position, not at
     // whichever physical position the wheel happened to have on start.
     input_pos_ = 0.0f;
@@ -173,6 +184,15 @@ bool Controller::anticogging_calibration(float pos_estimate, float vel_estimate)
             ++config_.anticogging.index;
             anticogging_phase_elapsed_ = 0.0f;
         } else if (anticogging_phase_elapsed_ >= kAnticoggingPointTimeoutSeconds) {
+            anticogging_timeout_index_ = config_.anticogging.index;
+            anticogging_timeout_phase_ = 1;
+            anticogging_timeout_reason_ = 1;
+            anticogging_timeout_axis_error_ = static_cast<uint32_t>(axis_->error_);
+            anticogging_timeout_motor_error_ = static_cast<uint32_t>(axis_->motor_.error_);
+            anticogging_timeout_pos_error_counts_ = std::abs(input_pos_ - pos_estimate) * axis_->encoder_.config_.cpr;
+            anticogging_timeout_raw_velocity_ = vel_estimate;
+            anticogging_timeout_filtered_velocity_ = anticogging_filtered_vel_estimate_;
+            anticogging_timeout_elapsed_ = anticogging_phase_elapsed_;
             cancel_anticogging_calibration();
             return false;
         }
@@ -217,6 +237,15 @@ bool Controller::anticogging_calibration(float pos_estimate, float vel_estimate)
     }
 
     if (anticogging_phase_elapsed_ >= kAnticoggingHomeTimeoutSeconds) {
+        anticogging_timeout_index_ = config_.anticogging.index;
+        anticogging_timeout_phase_ = 2;
+        anticogging_timeout_reason_ = 1;
+        anticogging_timeout_axis_error_ = static_cast<uint32_t>(axis_->error_);
+        anticogging_timeout_motor_error_ = static_cast<uint32_t>(axis_->motor_.error_);
+        anticogging_timeout_pos_error_counts_ = std::abs(input_pos_ - pos_estimate) * axis_->encoder_.config_.cpr;
+        anticogging_timeout_raw_velocity_ = vel_estimate;
+        anticogging_timeout_filtered_velocity_ = anticogging_filtered_vel_estimate_;
+        anticogging_timeout_elapsed_ = anticogging_phase_elapsed_;
         cancel_anticogging_calibration();
     }
 

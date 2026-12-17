@@ -103,7 +103,7 @@ static Introspectable root_obj = ODrive4TypeInfo<ODrive>::make_introspectable(od
 // @brief Sends a line on the specified output.
 template<typename ... TArgs>
 void AsciiProtocol::respond(bool include_checksum, const char * fmt, TArgs&& ... args) {
-    char tx_buf[64];
+    char tx_buf[128];
 
     size_t len = snprintf(tx_buf, sizeof(tx_buf), fmt, std::forward<TArgs>(args)...);
 
@@ -344,6 +344,20 @@ void AsciiProtocol::process_line(cbufptr_t buffer) {
             if (sscanf(cmd, "J %u", &val) == 1) {
                 axes[0].controller_.anticogging_valid_ = (val != 0);
             }
+            break;
+        }
+        case 'A': {                                                            // Last Anticogging timeout diagnostics
+            const Controller& c = axes[0].controller_;
+            respond(use_checksum, "A ph=%u r=%u i=%lu p=%.1f rv=%.4f fv=%.4f t=%.2f ae=%08lx me=%08lx",
+                (unsigned)c.anticogging_timeout_phase_,
+                (unsigned)c.anticogging_timeout_reason_,
+                (unsigned long)c.anticogging_timeout_index_,
+                (double)c.anticogging_timeout_pos_error_counts_,
+                (double)c.anticogging_timeout_raw_velocity_,
+                (double)c.anticogging_timeout_filtered_velocity_,
+                (double)c.anticogging_timeout_elapsed_,
+                (unsigned long)c.anticogging_timeout_axis_error_,
+                (unsigned long)c.anticogging_timeout_motor_error_);
             break;
         }
         case 'j': {                                                            // Anticogging valid read — j

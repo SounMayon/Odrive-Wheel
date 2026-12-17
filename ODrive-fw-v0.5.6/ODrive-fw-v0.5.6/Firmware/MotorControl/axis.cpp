@@ -355,8 +355,32 @@ bool Axis::run_closed_loop_control_loop() {
     set_step_dir_active(config_.enable_step_dir && config_.step_dir_always_on);
     stop_closed_loop_control();
 
-    // If CLOSED_LOOP_CONTROL was interrupted while Anticogging was active,
-    // clear the partial calibration after disarming and restore the old mode.
+    // Preserve the last calibration state before cancellation clears its index
+    // and timing data. This also captures motor faults such as BAD_TIMING.
+    if (controller_.config_.anticogging.calib_anticogging ||
+        controller_.anticogging_returning_home_) {
+        const auto diag_pos = encoder_.pos_estimate_.present();
+        const auto diag_vel = encoder_.vel_estimate_.present();
+        controller_.anticogging_timeout_index_ = controller_.config_.anticogging.index;
+        controller_.anticogging_timeout_phase_ =
+            controller_.anticogging_returning_home_ ? 2 : 1;
+        controller_.anticogging_timeout_reason_ = 2;
+        controller_.anticogging_timeout_pos_error_counts_ =
+            diag_pos.has_value()
+                ? std::abs(controller_.input_pos_ - *diag_pos) * encoder_.config_.cpr
+                : 0.0f;
+        controller_.anticogging_timeout_raw_velocity_ = diag_vel.value_or(0.0f);
+        controller_.anticogging_timeout_filtered_velocity_ =
+            controller_.anticogging_filtered_vel_estimate_;
+        controller_.anticogging_timeout_elapsed_ =
+            controller_.anticogging_phase_elapsed_;
+        controller_.anticogging_timeout_axis_error_ =
+            static_cast<uint32_t>(error_);
+        controller_.anticogging_timeout_motor_error_ =
+            static_cast<uint32_t>(motor_.error_);
+    }
+
+    // Clear the partial calibration after disarming and restore the old mode.
     controller_.cancel_anticogging_calibration();
 
     return check_for_errors();
